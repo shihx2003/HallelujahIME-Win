@@ -1,0 +1,20 @@
+[package]
+name = "hallelujah-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Offline English completion, spellcheck, pinyin reverse-lookup and dictionary engine for HallelujahIME-Win"
+
+[dependencies]
+hallelujah-protocol = { path = "../protocol" }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde_json = "1"
+
+[[example]]
+name = "latency"
+path = "examples/latency.rs"
+
+[[example]]
+name = "repl"
+path = "examples/repl.rs"

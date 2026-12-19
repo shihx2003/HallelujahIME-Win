@@ -1,0 +1,64 @@
+# Build & release outputs
+dist/
+build/
+out/
+target/
+bin/
+obj/
+x64/
+x86/
+ARM64/
+Debug/
+Release/
+RelWithDebInfo/
+MinSizeRel/
+
+# C / C++ / MSVC / CMake
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.dll
+*.exe
+*.suo
+*.user
+*.sln.docstates
+.vs/
+CMakeCache.txt
+CMakeFiles/
+cmake-build-*/
+
+# Rust / Cargo
+Cargo.lock.bak
+**/*.rs.bk
+
+# Copied large upstream dictionary binaries (keep assets/.gitkeep)
+assets/*.sqlite3
+assets/*.sqlite3-*
+assets/*.json
+
+# Python (if used for dictionary preprocessing scripts)
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Runtime user data, personal dictionaries & debug logs
+data/
+logs/
+*.log
+*.db-wal
+*.db-shm
+user_dict.*
+personal_*
+
+# IDE & OS
+.vscode/
+.idea/
+*.swp
+*.swo
+Thumbs.db
+Desktop.ini
+.DS_Store

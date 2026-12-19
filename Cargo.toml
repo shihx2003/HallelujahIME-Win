@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = [
+    "src/protocol",
+    "src/engine",
+    "src/ui",
+    "src/server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+authors = ["HallelujahIME-Win Contributors"]

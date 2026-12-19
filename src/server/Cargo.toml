@@ -1,0 +1,22 @@
+[package]
+name = "hallelujah-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "hallelujah_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "HallelujahIME"
+path = "src/main.rs"
+
+[dependencies]
+hallelujah-protocol = { path = "../protocol" }
+hallelujah-engine = { path = "../engine" }
+hallelujah-ui = { path = "../ui" }
+
+[dev-dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }

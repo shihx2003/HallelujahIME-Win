@@ -1,0 +1,651 @@
+//! Direct2D 1.1 + DirectWrite candidate window renderer with cached brushes and text layouts.
+
+use hallelujah_protocol::PanelSnapshot;
+use windows::core::{w, Interface, Result as WinResult};
+use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_OPTIONS, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
+    D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWriteCreateFactory, IDWriteFactory, IDWriteInlineObject, IDWriteTextFormat, IDWriteTextLayout,
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS,
+    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_WORD_WRAPPING_WRAP,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+
+use crate::layout::{compute_panel_layout, format_annotation, PanelLayout, FOOTER_PADDING_X};
+use crate::Theme;
+
+const WORD_FONT_SIZE: f32 = 14.0;
+const NUMBER_FONT_SIZE: f32 = 11.0;
+const DETAIL_FONT_SIZE: f32 = 12.0;
+const NUMBER_GAP_DIP: f32 = 5.0;
+
+/// Convert `0xRRGGBB` hex color + alpha into Direct2D `D2D1_COLOR_F`.
+pub(crate) fn rgb_to_colorf(hex: u32, alpha: f32) -> D2D1_COLOR_F {
+    let r = ((hex >> 16) & 0xFF) as f32 / 255.0;
+    let g = ((hex >> 8) & 0xFF) as f32 / 255.0;
+    let b = (hex & 0xFF) as f32 / 255.0;
+    D2D1_COLOR_F { r, g, b, a: alpha }
+}
+
+/// Convert `0xRRGGBB` hex color into Win32 `COLORREF` (`0x00BBGGRR`).
+pub(crate) fn rgb_to_colorref(hex: u32) -> u32 {
+    let r = (hex >> 16) & 0xFF;
+    let g = (hex >> 8) & 0xFF;
+    let b = hex & 0xFF;
+    (b << 16) | (g << 8) | r
+}
+
+/// Linearly blend two `0xRRGGBB` colors (`t = 0.0` => `a`, `t = 1.0` => `b`).
+fn lerp_rgb(a: u32, b: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |shift: u32| -> u32 {
+        let ca = ((a >> shift) & 0xFF) as f32;
+        let cb = ((b >> shift) & 0xFF) as f32;
+        (ca + (cb - ca) * t).round().clamp(0.0, 255.0) as u32
+    };
+    (mix(16) << 16) | (mix(8) << 8) | mix(0)
+}
+
+fn to_utf16(text: &str) -> Vec<u16> {
+    text.encode_utf16().collect()
+}
+
+struct CachedBrushes {
+    border: ID2D1SolidColorBrush,
+    word: ID2D1SolidColorBrush,
+    word_active: ID2D1SolidColorBrush,
+    number: ID2D1SolidColorBrush,
+    number_active: ID2D1SolidColorBrush,
+    pill: ID2D1SolidColorBrush,
+    pill_hover: ID2D1SolidColorBrush,
+    annotation: ID2D1SolidColorBrush,
+}
+
+impl CachedBrushes {
+    fn create(rt: &ID2D1HwndRenderTarget, theme: &Theme) -> WinResult<Self> {
+        let hover_hex = lerp_rgb(theme.background, theme.pill, 0.55);
+        let annotation_hex = lerp_rgb(theme.word, theme.background, 0.28);
+        // SAFETY: `rt` is a valid live render target on the UI thread.
+        unsafe {
+            Ok(Self {
+                border: rt.CreateSolidColorBrush(&rgb_to_colorf(theme.border, 1.0), None)?,
+                word: rt.CreateSolidColorBrush(&rgb_to_colorf(theme.word, 1.0), None)?,
+                word_active: rt
+                    .CreateSolidColorBrush(&rgb_to_colorf(theme.word_active, 1.0), None)?,
+                number: rt.CreateSolidColorBrush(&rgb_to_colorf(theme.number, 1.0), None)?,
+                number_active: rt
+                    .CreateSolidColorBrush(&rgb_to_colorf(theme.number_active, 1.0), None)?,
+                pill: rt.CreateSolidColorBrush(&rgb_to_colorf(theme.pill, 1.0), None)?,
+                pill_hover: rt.CreateSolidColorBrush(&rgb_to_colorf(hover_hex, 1.0), None)?,
+                annotation: rt.CreateSolidColorBrush(&rgb_to_colorf(annotation_hex, 1.0), None)?,
+            })
+        }
+    }
+}
+
+struct CachedCellVisual {
+    word_layout: IDWriteTextLayout,
+    digit_layout: Option<IDWriteTextLayout>,
+}
+
+#[derive(Default)]
+struct CachedScene {
+    layout: PanelLayout,
+    cells: Vec<CachedCellVisual>,
+    footer_layout: Option<IDWriteTextLayout>,
+}
+
+/// Owns Direct2D/DirectWrite factories, cached text formats, cached theme brushes,
+/// and the pre-shaped text layouts for the currently displayed candidate snapshot.
+pub(crate) struct Renderer {
+    hwnd: HWND,
+    d2d_factory: ID2D1Factory,
+    dwrite_factory: IDWriteFactory,
+    word_fmt: IDWriteTextFormat,
+    word_trim_sign: IDWriteInlineObject,
+    number_fmt: IDWriteTextFormat,
+    detail_fmt: IDWriteTextFormat,
+    number_gutter_dip: f32,
+    theme: Theme,
+    dpi: u32,
+    draw_fallback_border: bool,
+    rt: Option<ID2D1HwndRenderTarget>,
+    brushes: Option<CachedBrushes>,
+    scene: CachedScene,
+}
+
+impl Renderer {
+    pub(crate) fn new(
+        hwnd: HWND,
+        theme: Theme,
+        dpi: u32,
+        draw_fallback_border: bool,
+    ) -> WinResult<Self> {
+        let dpi = dpi.max(72);
+        // SAFETY: Direct2D/DirectWrite factories are single-thread/shared safe COM objects.
+        unsafe {
+            let d2d_factory: ID2D1Factory = D2D1CreateFactory(
+                D2D1_FACTORY_TYPE_SINGLE_THREADED,
+                Some(&D2D1_FACTORY_OPTIONS::default()),
+            )?;
+            let dwrite_factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+
+            let word_fmt = dwrite_factory.CreateTextFormat(
+                w!("Segoe UI"),
+                None,
+                DWRITE_FONT_WEIGHT_MEDIUM,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                WORD_FONT_SIZE,
+                w!("en-US"),
+            )?;
+            word_fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            word_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            word_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+
+            let word_trim_sign = dwrite_factory.CreateEllipsisTrimmingSign(&word_fmt)?;
+            let trimming = DWRITE_TRIMMING {
+                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                delimiter: 0,
+                delimiterCount: 0,
+            };
+            word_fmt.SetTrimming(&trimming, Some(&word_trim_sign))?;
+
+            let number_fmt = dwrite_factory.CreateTextFormat(
+                w!("Consolas"),
+                None,
+                DWRITE_FONT_WEIGHT_MEDIUM,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                NUMBER_FONT_SIZE,
+                w!("en-US"),
+            )?;
+            number_fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            number_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            number_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+
+            let detail_fmt = dwrite_factory.CreateTextFormat(
+                w!("Segoe UI"),
+                None,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                DETAIL_FONT_SIZE,
+                w!("en-US"),
+            )?;
+            detail_fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+            detail_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            detail_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+
+            let digit_sample = to_utf16("9");
+            let digit_layout =
+                dwrite_factory.CreateTextLayout(&digit_sample, &number_fmt, 64.0, 64.0)?;
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            digit_layout.GetMetrics(&mut metrics)?;
+            let number_gutter_dip = metrics.widthIncludingTrailingWhitespace + NUMBER_GAP_DIP;
+
+            Ok(Self {
+                hwnd,
+                d2d_factory,
+                dwrite_factory,
+                word_fmt,
+                word_trim_sign,
+                number_fmt,
+                detail_fmt,
+                number_gutter_dip,
+                theme,
+                dpi,
+                draw_fallback_border,
+                rt: None,
+                brushes: None,
+                scene: CachedScene::default(),
+            })
+        }
+    }
+
+    pub(crate) fn layout(&self) -> &PanelLayout {
+        &self.scene.layout
+    }
+
+    pub(crate) fn theme(&self) -> Theme {
+        self.theme
+    }
+
+    pub(crate) fn set_fallback_border(&mut self, enabled: bool) {
+        self.draw_fallback_border = enabled;
+    }
+
+    pub(crate) fn set_theme(&mut self, theme: Theme) {
+        if self.theme == theme {
+            return;
+        }
+        self.theme = theme;
+        if let Some(rt) = &self.rt {
+            self.brushes = CachedBrushes::create(rt, &self.theme).ok();
+        }
+    }
+
+    pub(crate) fn set_dpi(&mut self, dpi: u32) {
+        let clamped = dpi.max(72);
+        if self.dpi == clamped {
+            return;
+        }
+        self.dpi = clamped;
+        if let Some(rt) = &self.rt {
+            // SAFETY: Valid render target on UI thread.
+            unsafe {
+                rt.SetDpi(self.dpi as f32, self.dpi as f32);
+            }
+        }
+    }
+
+    pub(crate) fn clear_scene(&mut self) {
+        self.scene = CachedScene::default();
+    }
+
+    /// Measure visible candidates and annotation, rebuild cached DirectWrite text layouts,
+    /// and store the computed [`PanelLayout`].
+    pub(crate) fn rebuild_layout(
+        &mut self,
+        snapshot: &PanelSnapshot,
+        show_annotations: bool,
+        max_work_width_dip: f32,
+    ) -> WinResult<&PanelLayout> {
+        let count = snapshot.candidates.len();
+        if count == 0 {
+            self.scene = CachedScene::default();
+            return Ok(&self.scene.layout);
+        }
+
+        let columns = crate::layout::clamp_grid_columns(snapshot.grid_columns);
+        let total_rows = count.div_ceil(columns);
+        let rendered_rows = if snapshot.grid_expanded {
+            total_rows.min(crate::layout::GRID_MAX_VISIBLE_ROWS)
+        } else {
+            1
+        };
+        let max_row_offset = total_rows.saturating_sub(rendered_rows);
+        let visible_row_offset = if snapshot.grid_expanded {
+            snapshot.visible_row_offset.min(max_row_offset)
+        } else {
+            0
+        };
+        let first_index = visible_row_offset * columns;
+        let last_index = count.min(first_index + rendered_rows * columns);
+
+        // Measure only the visible window; keep Vec parallel to `snapshot.candidates`.
+        let mut cell_content_widths = vec![0.0_f32; count];
+        let mut measured_words: Vec<(usize, IDWriteTextLayout)> =
+            Vec::with_capacity(last_index.saturating_sub(first_index));
+
+        // SAFETY: `dwrite_factory` and formats are valid UI-thread COM objects.
+        unsafe {
+            for (idx, item) in snapshot
+                .candidates
+                .iter()
+                .enumerate()
+                .take(last_index)
+                .skip(first_index)
+            {
+                let utf16 = to_utf16(&item.word);
+                let text_layout = self.dwrite_factory.CreateTextLayout(
+                    &utf16,
+                    &self.word_fmt,
+                    2048.0,
+                    crate::layout::ROW_HEIGHT,
+                )?;
+                let mut metrics = DWRITE_TEXT_METRICS::default();
+                text_layout.GetMetrics(&mut metrics)?;
+                cell_content_widths[idx] =
+                    self.number_gutter_dip + metrics.widthIncludingTrailingWhitespace.ceil();
+                measured_words.push((idx, text_layout));
+            }
+        }
+
+        let annotation_text =
+            format_annotation(snapshot.active_annotation.as_ref(), show_annotations);
+
+        let mut footer_unwrapped_width = 0.0_f32;
+        let mut footer_layout: Option<IDWriteTextLayout> = None;
+        if let Some(ref text) = annotation_text {
+            let utf16 = to_utf16(text);
+            // SAFETY: Valid UI-thread DirectWrite objects.
+            unsafe {
+                let single_line = self.dwrite_factory.CreateTextLayout(
+                    &utf16,
+                    &self.detail_fmt,
+                    4096.0,
+                    256.0,
+                )?;
+                single_line.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                let mut metrics = DWRITE_TEXT_METRICS::default();
+                single_line.GetMetrics(&mut metrics)?;
+                footer_unwrapped_width = metrics.widthIncludingTrailingWhitespace.ceil();
+
+                let wrap_layout = self.dwrite_factory.CreateTextLayout(
+                    &utf16,
+                    &self.detail_fmt,
+                    4096.0,
+                    256.0,
+                )?;
+                footer_layout = Some(wrap_layout);
+            }
+        }
+
+        let dwrite_factory_ref = &self.dwrite_factory;
+        let detail_fmt_ref = &self.detail_fmt;
+        let layout = compute_panel_layout(
+            snapshot,
+            &cell_content_widths,
+            annotation_text.clone(),
+            footer_unwrapped_width,
+            |wrap_w| {
+                let Some(ref fl) = footer_layout else {
+                    return 0.0;
+                };
+                // SAFETY: Valid UI-thread DirectWrite text layout.
+                unsafe {
+                    let _ = fl.SetMaxWidth(wrap_w);
+                    let _ = fl.SetMaxHeight(256.0);
+                    let mut metrics = DWRITE_TEXT_METRICS::default();
+                    if fl.GetMetrics(&mut metrics).is_ok() {
+                        metrics.height.ceil()
+                    } else if let Some(ref text) = annotation_text {
+                        let utf16 = to_utf16(text);
+                        dwrite_factory_ref
+                            .CreateTextLayout(&utf16, detail_fmt_ref, wrap_w, 256.0)
+                            .ok()
+                            .and_then(|tmp| {
+                                let mut m = DWRITE_TEXT_METRICS::default();
+                                tmp.GetMetrics(&mut m).ok().map(|()| m.height.ceil())
+                            })
+                            .unwrap_or(16.0)
+                    } else {
+                        16.0
+                    }
+                }
+            },
+            max_work_width_dip,
+        );
+
+        let trimming = DWRITE_TRIMMING {
+            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+            delimiter: 0,
+            delimiterCount: 0,
+        };
+        let mut word_iter = measured_words.into_iter();
+        let mut cached_cells = Vec::with_capacity(layout.cells.len());
+
+        for cell in &layout.cells {
+            let word_layout = loop {
+                match word_iter.next() {
+                    Some((idx, wl)) if idx == cell.index => break wl,
+                    Some(_) => continue,
+                    None => {
+                        let utf16 = to_utf16(&snapshot.candidates[cell.index].word);
+                        unsafe {
+                            break self.dwrite_factory.CreateTextLayout(
+                                &utf16,
+                                &self.word_fmt,
+                                2048.0,
+                                cell.text_rect.height,
+                            )?;
+                        }
+                    }
+                }
+            };
+
+            let max_word_w = (cell.text_rect.width - self.number_gutter_dip).max(1.0);
+            unsafe {
+                let _ = word_layout.SetMaxWidth(max_word_w);
+                let _ = word_layout.SetMaxHeight(cell.text_rect.height.max(1.0));
+                let _ = word_layout.SetTrimming(&trimming, Some(&self.word_trim_sign));
+            }
+
+            let digit_layout = if let Some(digit) = cell.digit {
+                let s = digit.to_string();
+                let utf16 = to_utf16(&s);
+                unsafe {
+                    let dl = self.dwrite_factory.CreateTextLayout(
+                        &utf16,
+                        &self.number_fmt,
+                        self.number_gutter_dip.max(8.0),
+                        cell.text_rect.height.max(1.0),
+                    )?;
+                    Some(dl)
+                }
+            } else {
+                None
+            };
+
+            cached_cells.push(CachedCellVisual {
+                word_layout,
+                digit_layout,
+            });
+        }
+
+        self.scene = CachedScene {
+            layout,
+            cells: cached_cells,
+            footer_layout,
+        };
+        Ok(&self.scene.layout)
+    }
+
+    pub(crate) fn resize_render_target(&mut self, pixel_w: u32, pixel_h: u32) -> WinResult<()> {
+        let pixel_w = pixel_w.max(1);
+        let pixel_h = pixel_h.max(1);
+        if self.rt.is_none() {
+            self.create_render_target(pixel_w, pixel_h)?;
+            return Ok(());
+        }
+        if let Some(rt) = &self.rt {
+            let size = D2D_SIZE_U {
+                width: pixel_w,
+                height: pixel_h,
+            };
+            // SAFETY: Valid UI-thread render target.
+            unsafe {
+                rt.Resize(&size)?;
+                rt.SetDpi(self.dpi as f32, self.dpi as f32);
+            }
+        }
+        Ok(())
+    }
+
+    /// Paint the cached layout into `self.hwnd`, automatically recreating the render target
+    /// once if `D2DERR_RECREATE_TARGET` is returned.
+    pub(crate) fn render(
+        &mut self,
+        pixel_w: u32,
+        pixel_h: u32,
+        hovered_index: Option<usize>,
+    ) -> WinResult<()> {
+        for attempt in 0..2 {
+            if self.rt.is_none() || self.brushes.is_none() {
+                self.create_render_target(pixel_w.max(1), pixel_h.max(1))?;
+            } else if attempt == 0 {
+                let _ = self.resize_render_target(pixel_w.max(1), pixel_h.max(1));
+            }
+
+            let err = self.render_once(hovered_index);
+            match err {
+                Ok(()) => return Ok(()),
+                Err(e) if e.code() == D2DERR_RECREATE_TARGET && attempt == 0 => {
+                    self.drop_render_target();
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    fn create_render_target(&mut self, pixel_w: u32, pixel_h: u32) -> WinResult<()> {
+        let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            },
+            dpiX: self.dpi as f32,
+            dpiY: self.dpi as f32,
+            usage: D2D1_RENDER_TARGET_USAGE_NONE,
+            minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+        };
+        let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+            hwnd: self.hwnd,
+            pixelSize: D2D_SIZE_U {
+                width: pixel_w.max(1),
+                height: pixel_h.max(1),
+            },
+            presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+        };
+        // SAFETY: `self.hwnd` is live and owned by this UI thread.
+        let rt = unsafe {
+            let rt = self
+                .d2d_factory
+                .CreateHwndRenderTarget(&rt_props, &hwnd_props)?;
+            rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+            rt
+        };
+        let brushes = CachedBrushes::create(&rt, &self.theme)?;
+        self.rt = Some(rt);
+        self.brushes = Some(brushes);
+        Ok(())
+    }
+
+    fn drop_render_target(&mut self) {
+        self.brushes = None;
+        self.rt = None;
+    }
+
+    fn render_once(&self, hovered_index: Option<usize>) -> WinResult<()> {
+        let (Some(rt), Some(brushes)) = (&self.rt, &self.brushes) else {
+            return Ok(());
+        };
+        let layout = &self.scene.layout;
+        let pill_radius = (self.theme.corner_radius - 2.0).max(0.0);
+        let bg_color = rgb_to_colorf(self.theme.background, 1.0);
+
+        // SAFETY: All Direct2D/DirectWrite objects belong to this UI thread and remain alive.
+        unsafe {
+            rt.BeginDraw();
+            rt.Clear(Some(&bg_color));
+
+            if self.draw_fallback_border && layout.width > 1.0 && layout.height > 1.0 {
+                let border_rect = D2D_RECT_F {
+                    left: 0.5,
+                    top: 0.5,
+                    right: layout.width - 0.5,
+                    bottom: layout.height - 0.5,
+                };
+                let rrect = D2D1_ROUNDED_RECT {
+                    rect: border_rect,
+                    radiusX: self.theme.corner_radius,
+                    radiusY: self.theme.corner_radius,
+                };
+                rt.DrawRoundedRectangle(&rrect, &brushes.border, 1.0, None);
+            }
+
+            for (cell, visual) in layout.cells.iter().zip(self.scene.cells.iter()) {
+                let is_hovered = !cell.active && hovered_index == Some(cell.index);
+                if cell.active || is_hovered {
+                    let pill_rrect = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: cell.pill_rect.x,
+                            top: cell.pill_rect.y,
+                            right: cell.pill_rect.right(),
+                            bottom: cell.pill_rect.bottom(),
+                        },
+                        radiusX: pill_radius,
+                        radiusY: pill_radius,
+                    };
+                    let fill_brush = if cell.active {
+                        &brushes.pill
+                    } else {
+                        &brushes.pill_hover
+                    };
+                    rt.FillRoundedRectangle(&pill_rrect, fill_brush);
+                }
+
+                if let Some(ref digit_layout) = visual.digit_layout {
+                    let num_brush = if cell.active {
+                        &brushes.number_active
+                    } else {
+                        &brushes.number
+                    };
+                    // Small optical nudge keeps 11 DIP Consolas digits level with 14 DIP Segoe UI.
+                    let origin = D2D_POINT_2F {
+                        x: cell.text_rect.x,
+                        y: cell.text_rect.y + 0.5,
+                    };
+                    rt.DrawTextLayout(origin, digit_layout, num_brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                }
+
+                let word_brush = if cell.active {
+                    &brushes.word_active
+                } else {
+                    &brushes.word
+                };
+                let word_origin = D2D_POINT_2F {
+                    x: cell.text_rect.x + self.number_gutter_dip,
+                    y: cell.text_rect.y,
+                };
+                rt.DrawTextLayout(
+                    word_origin,
+                    &visual.word_layout,
+                    word_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
+            }
+
+            if let Some(div_y) = layout.divider_y {
+                let p0 = D2D_POINT_2F {
+                    x: FOOTER_PADDING_X,
+                    y: div_y + 0.5,
+                };
+                let p1 = D2D_POINT_2F {
+                    x: (layout.width - FOOTER_PADDING_X).max(FOOTER_PADDING_X),
+                    y: div_y + 0.5,
+                };
+                rt.DrawLine(p0, p1, &brushes.border, 1.0, None);
+            }
+
+            if let (Some(text_rect), Some(ref footer_layout)) =
+                (layout.footer_text_rect, &self.scene.footer_layout)
+            {
+                let origin = D2D_POINT_2F {
+                    x: text_rect.x,
+                    y: text_rect.y,
+                };
+                rt.DrawTextLayout(
+                    origin,
+                    footer_layout,
+                    &brushes.annotation,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
+            }
+
+            rt.EndDraw(None, None)
+        }
+    }
+}
+
+// Keep unused Interface import check clean if needed in future Direct2D 1.1 upgrades.
+#[allow(dead_code)]
+fn _assert_d2d_interface_available() {
+    let _ = ID2D1Factory::IID;
+}
