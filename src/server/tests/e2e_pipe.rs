@@ -327,9 +327,49 @@ fn end_to_end_named_pipe_engine_and_ui_flow() {
         max_us
     );
 
+    // Both TSF processes allocate local ID 1. A late caret, focus loss
+    // and disconnect on the old connection must leave the new owner alone.
+    type_word(&client, 1, "hydro", &mut latencies_us);
+    let activate = PipeRequest::SessionActivate {
+        session_id: 1,
+        pid: 456,
+        process_name: "other.exe".into(),
+    };
+    assert_eq!(client2.transact(&activate, 500).unwrap(), PipeResponse::Ack);
+    type_word(&client2, 1, "al", &mut latencies_us);
+    assert_eq!(dispatcher.session_count(), 2);
+    let hides = ui.hide_count();
+    let old_caret = ui.last_caret();
+    client
+        .transact(
+            &PipeRequest::CaretUpdate {
+                session_id: 1,
+                left: 1,
+                top: 2,
+                right: 3,
+                bottom: 4,
+                dpi: 96,
+                hwnd: 0,
+            },
+            500,
+        )
+        .unwrap();
+    assert_eq!(ui.last_caret(), old_caret);
+    client
+        .transact(&PipeRequest::FocusLost { session_id: 1 }, 500)
+        .unwrap();
+    drop(client);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while dispatcher.session_count() != 1 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(dispatcher.session_count(), 1);
+    let response = type_word(&client2, 1, "g", &mut latencies_us);
+    assert!(matches!(response, PipeResponse::KeyResponse { text, .. } if text == "alg"));
+    assert_eq!(ui.hide_count(), hides);
+
     // Clean shutdown.
     drop(client2);
-    drop(client);
     shutdown.store(true, Ordering::Release);
     handle.stop();
 }

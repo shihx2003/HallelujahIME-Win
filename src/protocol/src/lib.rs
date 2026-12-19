@@ -346,7 +346,7 @@ mod tests {
             r"\\.\pipe\HallelujahIME-Win-test-{session}-{}",
             std::process::id()
         );
-        let server = NamedPipeServer::create(&pipe_name).expect("server create should succeed");
+        let mut server = NamedPipeServer::create(&pipe_name).expect("server create should succeed");
         let server_thread = thread::spawn(move || {
             server
                 .accept(Some(Duration::from_secs(2)))

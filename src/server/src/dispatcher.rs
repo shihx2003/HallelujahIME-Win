@@ -75,10 +75,15 @@ impl SessionEntry {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct SessionKey {
+    connection: u64,
+    id: u32,
+}
+
 struct ServerState {
-    sessions: HashMap<u32, SessionEntry>,
-    active_session_id: Option<u32>,
-    panel_visible_session: Option<u32>,
+    sessions: HashMap<SessionKey, SessionEntry>,
+    panel_visible_session: Option<SessionKey>,
     show_annotations: bool,
 }
 
@@ -86,13 +91,13 @@ impl ServerState {
     fn new(initial_show_annotations: bool) -> Self {
         Self {
             sessions: HashMap::new(),
-            active_session_id: None,
+
             panel_visible_session: None,
             show_annotations: initial_show_annotations,
         }
     }
 
-    fn get_or_create_session(&mut self, session_id: u32) -> &mut SessionEntry {
+    fn get_or_create_session(&mut self, session_id: SessionKey) -> &mut SessionEntry {
         let show_annotations = self.show_annotations;
         self.sessions
             .entry(session_id)
@@ -130,6 +135,8 @@ pub struct ServerDispatcher<U: UiSink> {
     engine: Arc<Engine>,
     ui: U,
     substitutions_path: Option<PathBuf>,
+    // Serialize mutations through UI enqueue, without holding state across a sink call.
+    dispatch_order: Mutex<()>,
     state: Mutex<ServerState>,
     on_annotation_changed: Mutex<Option<AnnotationChangedCallback>>,
     logger: Option<Arc<DiagLogger>>,
@@ -163,6 +170,7 @@ impl<U: UiSink> ServerDispatcher<U> {
             engine,
             ui,
             substitutions_path,
+            dispatch_order: Mutex::new(()),
             state: Mutex::new(ServerState::new(initial_show_annotations)),
             on_annotation_changed: Mutex::new(None),
             logger: None,
@@ -181,7 +189,7 @@ impl<U: UiSink> ServerDispatcher<U> {
         }
     }
 
-    fn apply_ui_cmd(&self, cmd: UiCommand, session_id: Option<u32>) {
+    fn apply_ui_cmd(&self, cmd: UiCommand, session_id: Option<SessionKey>) {
         if let Some(logger) = &self.logger {
             match &cmd {
                 UiCommand::None => {}
@@ -189,8 +197,8 @@ impl<U: UiSink> ServerDispatcher<U> {
                     logger.log(
                         "ui",
                         &format!(
-                            "UpdatePanel sid={session_id:?} preedit={:?} candidates={} active={} caret={caret:?}",
-                            snapshot.preedit,
+                            "UpdatePanel sid={session_id:?} bytes={} candidates={} active={} caret={caret:?}",
+                            snapshot.preedit.len(),
                             snapshot.candidates.len(),
                             snapshot.active_index
                         ),
@@ -240,6 +248,7 @@ impl<U: UiSink> ServerDispatcher<U> {
 
     /// Toggles annotation visibility globally across all existing and future sessions.
     pub fn toggle_annotations(&self) -> bool {
+        let _order = lock(&self.dispatch_order);
         let toggle_key = KeyInput {
             vk: vk::OEM_3,
             unicode_char: u32::from('`'),
@@ -281,19 +290,20 @@ impl<U: UiSink> ServerDispatcher<U> {
     ///
     /// Returns the list of session IDs that were actually removed from state.
     pub fn handle_client_disconnect(&self, session_ids: &[u32]) -> Vec<u32> {
+        self.disconnect_sessions(0, session_ids)
+    }
+
+    pub(crate) fn disconnect_sessions(&self, connection: u64, session_ids: &[u32]) -> Vec<u32> {
+        let _order = lock(&self.dispatch_order);
         let (removed_ids, ui_cmd, hid_panel) = {
             let mut state = lock(&self.state);
             let mut removed_ids = Vec::new();
-            let mut active_matched = false;
             let mut panel_matched = false;
 
-            for &session_id in session_ids {
+            for &id in session_ids {
+                let session_id = SessionKey { connection, id };
                 if state.sessions.remove(&session_id).is_some() {
-                    removed_ids.push(session_id);
-                }
-                if state.active_session_id == Some(session_id) {
-                    state.active_session_id = None;
-                    active_matched = true;
+                    removed_ids.push(id);
                 }
                 if state.panel_visible_session == Some(session_id) {
                     panel_matched = true;
@@ -301,7 +311,7 @@ impl<U: UiSink> ServerDispatcher<U> {
             }
 
             let panel_orphaned = state.sessions.is_empty() && state.panel_visible_session.is_some();
-            if active_matched || panel_matched || panel_orphaned {
+            if panel_matched || panel_orphaned {
                 state.panel_visible_session = None;
                 (removed_ids, UiCommand::HidePanel, true)
             } else {
@@ -310,7 +320,7 @@ impl<U: UiSink> ServerDispatcher<U> {
         };
 
         self.log("disconnect", || {
-            format!("requested={session_ids:?} removed={removed_ids:?} hid_panel={hid_panel}")
+            format!("client#{connection} requested={session_ids:?} removed={removed_ids:?} hid_panel={hid_panel}")
         });
         self.apply_ui_cmd(ui_cmd, None);
         removed_ids
@@ -357,6 +367,15 @@ impl<U: UiSink> ServerDispatcher<U> {
 
     /// Dispatches a single [`PipeRequest`] and executes any resulting UI updates.
     pub fn handle_request(&self, request: PipeRequest) -> PipeResponse {
+        self.handle_client_request(0, request)
+    }
+
+    pub(crate) fn handle_client_request(
+        &self,
+        connection: u64,
+        request: PipeRequest,
+    ) -> PipeResponse {
+        let key = |id| SessionKey { connection, id };
         let log_ctx = self
             .logger
             .as_ref()
@@ -368,11 +387,11 @@ impl<U: UiSink> ServerDispatcher<U> {
                 session_id,
                 pid,
                 process_name,
-            } => self.handle_session_activate(session_id, pid, process_name),
+            } => self.handle_session_activate(key(session_id), pid, process_name),
             PipeRequest::SessionDeactivate { session_id } => {
-                self.handle_session_deactivate(session_id)
+                self.handle_session_deactivate(key(session_id))
             }
-            PipeRequest::FocusLost { session_id } => self.handle_focus_lost(session_id),
+            PipeRequest::FocusLost { session_id } => self.handle_focus_lost(key(session_id)),
             PipeRequest::CaretUpdate {
                 session_id,
                 left,
@@ -381,9 +400,10 @@ impl<U: UiSink> ServerDispatcher<U> {
                 bottom,
                 dpi,
                 hwnd: _,
-            } => {
-                self.handle_caret_update(session_id, CaretRect::new(left, top, right, bottom, dpi))
-            }
+            } => self.handle_caret_update(
+                key(session_id),
+                CaretRect::new(left, top, right, bottom, dpi),
+            ),
             PipeRequest::KeyEvent {
                 session_id,
                 vk,
@@ -391,7 +411,7 @@ impl<U: UiSink> ServerDispatcher<U> {
                 unicode_char,
                 modifiers,
                 is_key_down,
-            } => self.handle_key_event(session_id, vk, unicode_char, modifiers, is_key_down),
+            } => self.handle_key_event(key(session_id), vk, unicode_char, modifiers, is_key_down),
         };
 
         if let (Some(logger), Some((started, req_desc))) = (&self.logger, log_ctx) {
@@ -399,7 +419,7 @@ impl<U: UiSink> ServerDispatcher<U> {
             logger.log(
                 "ipc",
                 &format!(
-                    "req={req_desc} resp={} elapsed_us={elapsed_us} composing={:?} candidates={:?}",
+                    "client#{connection} req={req_desc} resp={} elapsed_us={elapsed_us} composing={:?} candidates={:?}",
                     format_response(&response),
                     meta.composing,
                     meta.candidate_count
@@ -412,10 +432,11 @@ impl<U: UiSink> ServerDispatcher<U> {
 
     fn handle_session_activate(
         &self,
-        session_id: u32,
+        session_id: SessionKey,
         pid: u32,
         process_name: String,
     ) -> (PipeResponse, RequestLogMeta) {
+        let _order = lock(&self.dispatch_order);
         let ui_cmd = {
             let mut state = lock(&self.state);
             let show_annotations = state.show_annotations;
@@ -423,7 +444,7 @@ impl<U: UiSink> ServerDispatcher<U> {
                 session_id,
                 SessionEntry::new(pid, process_name, show_annotations),
             );
-            state.active_session_id = Some(session_id);
+
             if state.panel_visible_session == Some(session_id) {
                 state.panel_visible_session = None;
                 UiCommand::HidePanel
@@ -441,13 +462,11 @@ impl<U: UiSink> ServerDispatcher<U> {
         )
     }
 
-    fn handle_session_deactivate(&self, session_id: u32) -> (PipeResponse, RequestLogMeta) {
+    fn handle_session_deactivate(&self, session_id: SessionKey) -> (PipeResponse, RequestLogMeta) {
+        let _order = lock(&self.dispatch_order);
         let ui_cmd = {
             let mut state = lock(&self.state);
             state.sessions.remove(&session_id);
-            if state.active_session_id == Some(session_id) {
-                state.active_session_id = None;
-            }
             if state.panel_visible_session == Some(session_id) {
                 state.panel_visible_session = None;
                 UiCommand::HidePanel
@@ -465,15 +484,15 @@ impl<U: UiSink> ServerDispatcher<U> {
         )
     }
 
-    fn handle_focus_lost(&self, session_id: u32) -> (PipeResponse, RequestLogMeta) {
+    fn handle_focus_lost(&self, session_id: SessionKey) -> (PipeResponse, RequestLogMeta) {
+        let _order = lock(&self.dispatch_order);
         let ui_cmd = {
             let mut state = lock(&self.state);
             if let Some(entry) = state.sessions.get_mut(&session_id) {
                 entry.session.reset();
+                entry.last_caret = None;
             }
-            let was_active_or_visible = state.active_session_id == Some(session_id)
-                || state.panel_visible_session == Some(session_id);
-            if was_active_or_visible {
+            if state.panel_visible_session == Some(session_id) {
                 state.panel_visible_session = None;
                 UiCommand::HidePanel
             } else {
@@ -492,15 +511,16 @@ impl<U: UiSink> ServerDispatcher<U> {
 
     fn handle_caret_update(
         &self,
-        session_id: u32,
+        session_id: SessionKey,
         rect: CaretRect,
     ) -> (PipeResponse, RequestLogMeta) {
+        let _order = lock(&self.dispatch_order);
         let (ui_cmd, is_composing) = {
             let mut state = lock(&self.state);
             let entry = state.get_or_create_session(session_id);
             entry.last_caret = Some(rect);
             let is_composing = entry.session.is_composing();
-            let ui_cmd = if is_composing {
+            let ui_cmd = if is_composing && state.panel_visible_session == Some(session_id) {
                 UiCommand::UpdateCaret(rect)
             } else {
                 UiCommand::None
@@ -519,12 +539,13 @@ impl<U: UiSink> ServerDispatcher<U> {
 
     fn handle_key_event(
         &self,
-        session_id: u32,
+        session_id: SessionKey,
         vk_code: u16,
         unicode_char: u32,
         modifiers: KeyModifiers,
         is_key_down: bool,
     ) -> (PipeResponse, RequestLogMeta) {
+        let order = lock(&self.dispatch_order);
         if !is_key_down {
             let (ui_cmd, is_composing) = {
                 let mut state = lock(&self.state);
@@ -564,7 +585,7 @@ impl<U: UiSink> ServerDispatcher<U> {
 
         let (response, ui_cmd, annotation_changed, meta) = {
             let mut state = lock(&self.state);
-            state.active_session_id = Some(session_id);
+
             let prev_global = state.show_annotations;
             let (out, caret, after_session_flag, is_composing) = {
                 let entry = state.get_or_create_session(session_id);
@@ -603,9 +624,7 @@ impl<U: UiSink> ServerDispatcher<U> {
                     snapshot: out.snapshot,
                     caret,
                 }
-            } else if state.panel_visible_session == Some(session_id)
-                || matches!(out.action, KeyAction::Commit | KeyAction::Clear)
-            {
+            } else if state.panel_visible_session == Some(session_id) {
                 state.panel_visible_session = None;
                 UiCommand::HidePanel
             } else {
@@ -628,6 +647,7 @@ impl<U: UiSink> ServerDispatcher<U> {
 
         // Issue UI updates and callbacks outside the state mutex.
         self.apply_ui_cmd(ui_cmd, Some(session_id));
+        drop(order);
         if let Some(enabled) = annotation_changed {
             if let Some(cb) = lock(&self.on_annotation_changed).as_ref() {
                 cb(enabled);
@@ -663,14 +683,9 @@ fn format_request(request: &PipeRequest) -> String {
         ),
         PipeRequest::KeyEvent {
             session_id,
-            vk,
-            scan_code,
-            unicode_char,
-            modifiers,
             is_key_down,
-        } => format!(
-            "KeyEvent(sid={session_id}, vk=0x{vk:02X}, scan=0x{scan_code:02X}, ch=0x{unicode_char:X}, mod={modifiers:?}, down={is_key_down})"
-        ),
+            ..
+        } => format!("KeyEvent(sid={session_id}, down={is_key_down})"),
     }
 }
 
@@ -684,10 +699,11 @@ fn format_response(response: &PipeResponse) -> String {
             cursor_pos,
             show_candidates,
         } => format!(
-            "KeyResponse(action={action:?}, text={text:?}, cursor={cursor_pos}, show={show_candidates})"
+            "KeyResponse(action={action:?}, bytes={}, cursor={cursor_pos}, show={show_candidates})",
+            text.len()
         ),
-        PipeResponse::Error { code, message } => {
-            format!("Error(code={code}, msg={message:?})")
+        PipeResponse::Error { code, .. } => {
+            format!("Error(code={code})")
         }
     }
 }
@@ -773,6 +789,21 @@ mod tests {
             modifiers: KeyModifiers::NONE,
             is_key_down: true,
         }
+    }
+
+    #[test]
+    fn diagnostics_omit_keystrokes_and_committed_text() {
+        assert_eq!(
+            format_request(&key(1, 65, 'a')),
+            format_request(&key(1, 66, 'b'))
+        );
+        let response = PipeResponse::KeyResponse {
+            action: KeyAction::Commit,
+            text: "private test string".into(),
+            cursor_pos: 0,
+            show_candidates: false,
+        };
+        assert!(!format_response(&response).contains("private"));
     }
 
     #[test]
@@ -928,7 +959,10 @@ mod tests {
         // Even with an empty session list, orphaned panel_visible_session is cleared.
         {
             let mut state = lock(&dispatcher.state);
-            state.panel_visible_session = Some(99);
+            state.panel_visible_session = Some(SessionKey {
+                connection: 0,
+                id: 99,
+            });
         }
         let hides_before = lock(&ui.events)
             .iter()
@@ -956,7 +990,10 @@ mod tests {
         });
 
         // Simulate stale UI state: session is not composing, yet panel_visible_session is set.
-        lock(&dispatcher.state).panel_visible_session = Some(5);
+        lock(&dispatcher.state).panel_visible_session = Some(SessionKey {
+            connection: 0,
+            id: 5,
+        });
 
         let resp = dispatcher.handle_request(PipeRequest::KeyEvent {
             session_id: 5,
@@ -978,7 +1015,10 @@ mod tests {
         assert_eq!(lock(&dispatcher.state).panel_visible_session, None);
 
         // Same guarantee for key-up events.
-        lock(&dispatcher.state).panel_visible_session = Some(5);
+        lock(&dispatcher.state).panel_visible_session = Some(SessionKey {
+            connection: 0,
+            id: 5,
+        });
         lock(&ui.events).clear();
         let resp_up = dispatcher.handle_request(PipeRequest::KeyEvent {
             session_id: 5,

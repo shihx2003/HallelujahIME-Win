@@ -21,9 +21,12 @@ pub const TSF_DEBUG_FLAG_FILE: &str = "debug_tsf.flag";
 /// Log file written under `<ExeDir>\data\logs\` when diagnostic logging is enabled.
 pub const SERVER_LOG_FILE: &str = "server.log";
 
+// Never truncate a user's existing diagnostic file.
+const MAX_LOG_BYTES: u64 = 8 * 1024 * 1024;
+
 /// Thread-safe append-only diagnostic logger backed by `std::fs::File`.
 pub struct DiagLogger {
-    file: Mutex<File>,
+    file: Mutex<(File, u64)>,
     start: Instant,
     mirror_stderr: bool,
     path: PathBuf,
@@ -57,8 +60,9 @@ impl DiagLogger {
             std::fs::create_dir_all(parent)?;
         }
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let bytes = file.metadata()?.len();
         Ok(Arc::new(Self {
-            file: Mutex::new(file),
+            file: Mutex::new((file, bytes)),
             start: Instant::now(),
             mirror_stderr,
             path,
@@ -82,9 +86,12 @@ impl DiagLogger {
         let line = format!("[{unix_ms} / {elapsed_ms}ms] [{tag}] {message}\n");
 
         {
-            let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
-            let _ = file.write_all(line.as_bytes());
-            let _ = file.flush();
+            let mut output = self.file.lock().unwrap_or_else(PoisonError::into_inner);
+            let end = output.1.saturating_add(line.len() as u64);
+            if end <= MAX_LOG_BYTES {
+                output.1 = end;
+                let _ = output.0.write_all(line.as_bytes());
+            }
         }
 
         if self.mirror_stderr {
@@ -103,6 +110,19 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.subsec_nanos());
         std::env::temp_dir().join(format!("hallelujah-logger-{label}-{pid}-{nanos}"))
+    }
+
+    #[test]
+    fn full_log_is_preserved_without_appending() {
+        let dir = temp_dir("limit");
+        let path = dir.join(SERVER_LOG_FILE);
+        std::fs::create_dir_all(&dir).unwrap();
+        File::create(&path).unwrap().set_len(MAX_LOG_BYTES).unwrap();
+        let logger = DiagLogger::open_file(path.clone(), false).unwrap();
+        logger.log("test", "skipped");
+        drop(logger);
+        assert_eq!(path.metadata().unwrap().len(), MAX_LOG_BYTES);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -112,8 +112,9 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD /
         m_sessionId = AllocateSessionId();
         m_processName = GetCurrentProcessBasenameUtf8();
         m_sessionActivatedSent = false;
-        m_isComposing = false;
-        m_pendingCaretUpdate = false;
+        SetActiveComposition(nullptr);
+        m_backendComposing = false;
+        m_bypassUntilBoundary = false;
         m_lastConnectFailTick = 0;
 
         (void)TsfLogger::Refresh(true);
@@ -151,6 +152,8 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD /
 STDMETHODIMP TextService::Deactivate() noexcept {
     try {
         TsfLogger::Log("Deactivate session=%u composing=%d", m_sessionId, m_isComposing ? 1 : 0);
+        FinishComposition();
+        m_backendComposing = false;
         if (m_pipeClient.IsConnected() && m_sessionActivatedSent) {
             protocol::PipeResponse response;
             const protocol::SessionDeactivateRequest req{m_sessionId};
@@ -164,9 +167,7 @@ STDMETHODIMP TextService::Deactivate() noexcept {
         }
         m_pipeClient.Disconnect();
         m_sessionActivatedSent = false;
-        m_pendingCaretUpdate = false;
-        m_composition.Reset();
-        m_isComposing = false;
+        SetActiveComposition(nullptr);
 
         UnadviseTextLayoutSink();
         UnadviseKeyEventSink();
@@ -177,9 +178,7 @@ STDMETHODIMP TextService::Deactivate() noexcept {
         return S_OK;
     } catch (...) {
         m_pipeClient.Disconnect();
-        m_pendingCaretUpdate = false;
-        m_composition.Reset();
-        m_isComposing = false;
+        SetActiveComposition(nullptr);
         UnadviseTextLayoutSink();
         m_threadMgr.Reset();
         m_clientId = TF_CLIENTID_NULL;
@@ -300,52 +299,38 @@ void TextService::UpdateTextLayoutSinkForDocMgr(ITfDocumentMgr* docMgr) noexcept
 }
 
 void TextService::NotifyFocusLostAndResetComposition() noexcept {
-    m_pendingCaretUpdate = false;
-    m_composition.Reset();
-    m_isComposing = false;
-
-    if (m_pipeClient.IsConnected()) {
+    const bool notify = std::exchange(m_backendComposing, false);
+    FinishComposition();
+    if (notify && m_pipeClient.IsConnected()) {
         protocol::PipeResponse response;
-        const protocol::FocusLostRequest req{m_sessionId};
-        (void)SendRequest(req, response, false);
+        (void)SendRequest(protocol::FocusLostRequest{m_sessionId}, response, false);
     }
 }
 
-void TextService::CommitStaleCompositionOnFailOpen(ITfContext* pic) noexcept {
+void TextService::FinishComposition() noexcept {
     m_pendingCaretUpdate = false;
-
-    if (!m_isComposing && !m_composition) {
+    if (!m_composition) {
         return;
     }
-
-    if (pic != nullptr && m_clientId != TF_CLIENTID_NULL) {
-        try {
-            Microsoft::WRL::ComPtr<EditSession> session;
-            session.Attach(new (std::nothrow) EditSession(
-                this,
-                pic,
-                EditOperation::EndCompositionKeepText,
-                {},
-                0,
-                false));
-            if (session) {
-                HRESULT sessionHr = S_OK;
-                const HRESULT reqHr = pic->RequestEditSession(
-                    m_clientId,
-                    session.Get(),
-                    TF_ES_SYNC | TF_ES_READWRITE,
-                    &sessionHr);
-                TsfLogger::Log(
-                    "EditSession op=EndCompositionKeepText failOpen reqHr=0x%08lX sessionHr=0x%08lX",
-                    static_cast<unsigned long>(reqHr),
-                    static_cast<unsigned long>(sessionHr));
-            }
-        } catch (...) {
-        }
+    // Detach before calling the host: EndComposition may synchronously re-enter
+    // OnCompositionTerminated. A delayed retry must only end the captured object.
+    auto owner = m_compositionContext;
+    Microsoft::WRL::ComPtr<EditSession> session;
+    session.Attach(new (std::nothrow) EditSession(
+        this, owner.Get(), EditOperation::EndCompositionKeepText));
+    SetActiveComposition(nullptr);
+    if (!session || !owner || m_clientId == TF_CLIENTID_NULL) {
+        return;
     }
-
-    m_composition.Reset();
-    m_isComposing = false;
+    HRESULT result = E_FAIL;
+    HRESULT request = owner->RequestEditSession(
+        m_clientId, session.Get(), TF_ES_SYNC | TF_ES_READWRITE, &result);
+    if (FAILED(request) || FAILED(result)) {
+        request = owner->RequestEditSession(
+            m_clientId, session.Get(), TF_ES_ASYNC | TF_ES_READWRITE, &result);
+        TsfLogger::Log("FinishComposition retry reqHr=0x%08lX sessionHr=0x%08lX",
+            static_cast<unsigned long>(request), static_cast<unsigned long>(result));
+    }
 }
 
 HRESULT TextService::RequestCaretQuerySession(ITfContext* pic, bool async) noexcept {
@@ -426,6 +411,9 @@ STDMETHODIMP TextService::OnPushContext(ITfContext* pic) noexcept {
 }
 
 STDMETHODIMP TextService::OnPopContext(ITfContext* pic) noexcept {
+    if (pic && pic == m_compositionContext.Get()) {
+        NotifyFocusLostAndResetComposition();
+    }
     if (pic != nullptr && pic == m_layoutSinkContext.Get()) {
         UnadviseTextLayoutSink();
     }
@@ -435,13 +423,14 @@ STDMETHODIMP TextService::OnPopContext(ITfContext* pic) noexcept {
 STDMETHODIMP TextService::OnCompositionTerminated(
     TfEditCookie /*ecWrite*/,
     ITfComposition* pComposition) noexcept {
-    const bool matched = (pComposition == nullptr || pComposition == m_composition.Get());
+    const bool matched = pComposition && pComposition == m_composition.Get();
     TsfLogger::Log(
         "OnCompositionTerminated session=%u matched=%d composing=%d",
         m_sessionId,
         matched ? 1 : 0,
         m_isComposing ? 1 : 0);
     if (matched) {
+        SetActiveComposition(nullptr);
         NotifyFocusLostAndResetComposition();
     }
     return S_OK;
@@ -451,7 +440,7 @@ STDMETHODIMP TextService::OnLayoutChange(
     ITfContext* pic,
     TfLayoutCode lcode,
     ITfContextView* /*pView*/) noexcept {
-    if (lcode != TF_LC_CHANGE || !m_pendingCaretUpdate) {
+    if (lcode != TF_LC_CHANGE || !m_pendingCaretUpdate || pic != m_compositionContext.Get()) {
         return S_OK;
     }
     if (pic == nullptr || m_clientId == TF_CLIENTID_NULL || !m_pipeClient.IsConnected()) {
@@ -609,16 +598,10 @@ HRESULT TextService::ApplyKeyResponse(
         break;
     }
 
-    *pfEaten = TRUE;
-
-    if (pic == nullptr || m_clientId == TF_CLIENTID_NULL) {
-        if (response.action == protocol::KeyAction::Commit ||
-            response.action == protocol::KeyAction::Clear) {
-            m_composition.Reset();
-            m_isComposing = false;
-            m_pendingCaretUpdate = false;
-        }
-        return S_OK;
+    *pfEaten = FALSE;
+    if (pic == nullptr || m_clientId == TF_CLIENTID_NULL ||
+        (m_composition && pic != m_compositionContext.Get())) {
+        return E_ABORT;
     }
 
     try {
@@ -638,6 +621,9 @@ HRESULT TextService::ApplyKeyResponse(
         std::wstring wideText = (op == EditOperation::ClearComposition)
             ? std::wstring{}
             : Utf8ToWide(response.text);
+        if (op != EditOperation::ClearComposition && wideText.empty()) {
+            return E_INVALIDARG;
+        }
 
         Microsoft::WRL::ComPtr<EditSession> session;
         session.Attach(new (std::nothrow) EditSession(
@@ -657,7 +643,10 @@ HRESULT TextService::ApplyKeyResponse(
             session.Get(),
             TF_ES_SYNC | TF_ES_READWRITE,
             &sessionHr);
-        const bool ok = SUCCEEDED(reqHr) && SUCCEEDED(sessionHr);
+        // A host may accept SetText and then reject selection or EndComposition.
+        // Never replay a key whose replacement was already written.
+        *pfEaten = session->TextWritten() ? TRUE : FALSE;
+        const bool ok = SUCCEEDED(reqHr) && sessionHr == S_OK && session->TextWritten();
         if (!ok) {
             TsfLogger::Log(
                 "EditSession FAILED op=%s reqHr=0x%08lX sessionHr=0x%08lX hasComp=%d",
@@ -665,10 +654,7 @@ HRESULT TextService::ApplyKeyResponse(
                 static_cast<unsigned long>(reqHr),
                 static_cast<unsigned long>(sessionHr),
                 m_composition ? 1 : 0);
-            if (!m_composition) {
-                m_isComposing = false;
-            }
-            return FAILED(reqHr) ? reqHr : sessionHr;
+            return FAILED(reqHr) ? reqHr : (FAILED(sessionHr) ? sessionHr : E_FAIL);
         }
         TsfLogger::Log(
             "EditSession op=%s reqHr=0x%08lX sessionHr=0x%08lX hasComp=%d",
@@ -676,12 +662,12 @@ HRESULT TextService::ApplyKeyResponse(
             static_cast<unsigned long>(reqHr),
             static_cast<unsigned long>(sessionHr),
             m_composition ? 1 : 0);
-        if (queryCaret && !session->CaretNeedsLayoutRetry()) {
+        if (queryCaret && pic == m_compositionContext.Get() && !session->CaretNeedsLayoutRetry()) {
             SendCaretUpdateIfValid(session->Caret());
         }
         return S_OK;
     } catch (...) {
-        return S_OK;
+        return E_FAIL;
     }
 }
 

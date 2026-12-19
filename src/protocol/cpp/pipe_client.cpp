@@ -91,9 +91,7 @@ bool WaitOverlapped(HANDLE pipe, OVERLAPPED& overlapped, DWORD timeoutMs, DWORD&
     }
     // Cancel pending I/O and wait until the kernel finishes touching stack OVERLAPPED/buffer.
     ::CancelIoEx(pipe, &overlapped);
-    DWORD ignored = 0;
-    ::GetOverlappedResult(pipe, &overlapped, &ignored, TRUE);
-    return false;
+    return ::GetOverlappedResult(pipe, &overlapped, &outBytes, TRUE) != FALSE;
 }
 
 bool WriteAllOverlapped(
@@ -302,6 +300,16 @@ bool PipeClient::Transact(
 
         auto decoded = DecodeResponse(respFrame);
         if (!decoded.has_value()) {
+            Disconnect();
+            return false;
+        }
+        const auto* ping = std::get_if<PingRequest>(&request);
+        const auto* pong = std::get_if<PongResponse>(&*decoded);
+        const bool expected = ping ? (pong && pong->seq == ping->seq)
+            : std::holds_alternative<KeyEventRequest>(request)
+                ? std::holds_alternative<KeyResponse>(*decoded)
+                : std::holds_alternative<AckResponse>(*decoded);
+        if (!expected) {
             Disconnect();
             return false;
         }

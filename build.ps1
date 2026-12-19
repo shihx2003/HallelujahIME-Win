@@ -87,6 +87,48 @@ function Invoke-PrepareAssets {
     & $script
 }
 
+function Publish-Dictionary {
+    $source = Join-Path $RepoRoot "assets"
+    $dest = Join-Path $DistDir "assets"
+    $names = @("words_with_frequency_and_translation_and_ipa.sqlite3", "phonex_encoded_words.json")
+    foreach ($name in $names) {
+        if (-not (Test-Path -LiteralPath (Join-Path $source $name) -PathType Leaf)) {
+            Invoke-PrepareAssets
+            break
+        }
+    }
+    & (Join-Path $RepoRoot "scripts\prepare_assets.ps1") -SourceDir $source -DestDir $dest
+}
+
+function Publish-TsfDll([string]$Source, [string]$Destination) {
+    if (Test-Path -LiteralPath $Destination) {
+        if ((Get-FileHash -LiteralPath $Destination).Hash -eq (Get-FileHash -LiteralPath $Source).Hash) {
+            return
+        }
+        # A mapped image may allow rename but reject overwriting its contents.
+        # Keep the old file if a running host still has it mapped.
+        try {
+            [IO.File]::Copy($Source, $Destination, $true)
+            return
+        } catch [System.IO.IOException], [System.UnauthorizedAccessException] {
+            if (($_.Exception.HResult -band 0xffff) -notin @(5, 32, 33)) { throw }
+            $backup = "$Destination.old.$([guid]::NewGuid().ToString('N'))"
+            [IO.File]::Move($Destination, $backup)
+            try {
+                [IO.File]::Copy($Source, $Destination)
+            } catch {
+                if (-not (Test-Path -LiteralPath $Destination)) {
+                    [IO.File]::Move($backup, $Destination)
+                }
+                throw
+            }
+            Write-Warning "Previous DLL retained at $backup. Restart hosts to load the new DLL."
+            return
+        }
+    }
+    [IO.File]::Copy($Source, $Destination)
+}
+
 function Invoke-BuildRust {
     Write-Host "==> Building Rust workspace ($Configuration)..."
     $cargo = Find-Cargo
@@ -132,6 +174,9 @@ function Invoke-BuildTsfArch {
     Write-Host "==> Building TSF DLL ($Arch, $Configuration)..."
     # Use Ninja or NMake Makefiles inside vcvarsall environment for deterministic single-config MSVC /MT build.
     $cmdLine = "`"$vcvars`" $vcvarsArg >nul && `"$cmake`" -S `"$TsfSourceDir`" -B `"$archBuildDir`" -G `"NMake Makefiles`" -DCMAKE_BUILD_TYPE=$Configuration && `"$cmake`" --build `"$archBuildDir`""
+    if ($Task -eq "All") {
+        $cmdLine += ' --target HallelujahTsf TsfRegression'
+    }
     & cmd.exe /d /c $cmdLine
     if ($LASTEXITCODE -ne 0) {
         throw "TSF $Arch build failed with exit code $LASTEXITCODE"
@@ -142,7 +187,11 @@ function Invoke-BuildTsfArch {
     if (-not (Test-Path -LiteralPath $dllSrc -PathType Leaf)) {
         throw "Expected TSF DLL not found: $dllSrc"
     }
-    Copy-Item -LiteralPath $dllSrc -Destination $dllDst -Force
+    if ($Task -eq "All") {
+        & (Join-Path $archBuildDir "TsfRegression.exe")
+        if ($LASTEXITCODE -ne 0) { throw "TSF $Arch regression failed" }
+    }
+    Publish-TsfDll -Source $dllSrc -Destination $dllDst
     Write-Host "[OK] Copied $dllDst"
 }
 
@@ -168,7 +217,8 @@ function Invoke-Test {
 
 function Invoke-Clean {
     Write-Host "==> Cleaning build artifacts..."
-    foreach ($dir in @($DistDir, $BuildDir, (Join-Path $RepoRoot "target"))) {
+    # The portable runtime contains user data. Only clean intermediate outputs.
+    foreach ($dir in @($BuildDir, (Join-Path $RepoRoot "target"))) {
         if (Test-Path -LiteralPath $dir) {
             Remove-Item -LiteralPath $dir -Recurse -Force
             Write-Host "[OK] Removed $dir"
@@ -183,6 +233,7 @@ switch ($Task) {
     "Test"          { Invoke-Test }
     "Clean"         { Invoke-Clean }
     "All" {
+        Publish-Dictionary
         Invoke-BuildRust
         Invoke-BuildTsf
         Invoke-Test

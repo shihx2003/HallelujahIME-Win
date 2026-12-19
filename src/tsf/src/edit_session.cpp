@@ -61,6 +61,7 @@ EditSession::EditSession(
     bool queryCaret) noexcept
     : m_textService(textService),
       m_context(context),
+      m_target(textService->ActiveComposition()),
       m_operation(operation),
       m_text(std::move(text)),
       m_cursorPos(cursorPos),
@@ -105,6 +106,15 @@ STDMETHODIMP EditSession::DoEditSession(TfEditCookie ec) noexcept {
     }
 
     try {
+        // Deferred cleanup owns the old composition. Never fetch the current
+        // one here or reposition a selection after the user switched documents.
+        if (m_operation == EditOperation::EndCompositionKeepText) {
+            return ApplyEndCompositionKeepText(ec);
+        }
+        if (m_target.Get() != m_textService->ActiveComposition().Get() ||
+            (m_target && m_textService->CompositionContext() != m_context.Get())) {
+            return E_ABORT;
+        }
         HRESULT hr = S_OK;
         switch (m_operation) {
         case EditOperation::UpdateComposition:
@@ -117,13 +127,18 @@ STDMETHODIMP EditSession::DoEditSession(TfEditCookie ec) noexcept {
             hr = ApplyClearComposition(ec);
             break;
         case EditOperation::EndCompositionKeepText:
-            hr = ApplyEndCompositionKeepText(ec);
-            break;
+            return E_UNEXPECTED;
         case EditOperation::QueryCaretRect:
         case EditOperation::AsyncQueryCaretRect:
             break;
         }
 
+        if (FAILED(hr)) {
+            return hr;
+        }
+        if (m_queryCaret && m_textService->CompositionContext() != m_context.Get()) {
+            return E_ABORT;
+        }
         if (m_queryCaret ||
             m_operation == EditOperation::QueryCaretRect ||
             m_operation == EditOperation::AsyncQueryCaretRect) {
@@ -136,7 +151,7 @@ STDMETHODIMP EditSession::DoEditSession(TfEditCookie ec) noexcept {
                 // Async layout-change retry sends the caret rect directly once retrieved.
                 // Do not re-arm m_pendingCaretUpdate here to avoid spin loops on hosts
                 // that repeatedly report TF_E_NOLAYOUT.
-                if (m_caret.valid) {
+                if (m_caret.valid && m_textService->ActiveComposition().Get() == m_target.Get()) {
                     m_textService->SendCaretUpdateIfValid(m_caret);
                 }
             } else if (noLayout) {
@@ -263,7 +278,7 @@ HRESULT EditSession::EnsureComposition(TfEditCookie ec, ITfComposition** outComp
         return FAILED(hr) ? hr : E_FAIL;
     }
 
-    m_textService->SetActiveComposition(newComposition.Get());
+    m_textService->SetActiveComposition(newComposition.Get(), m_context.Get());
     *outComposition = newComposition.Detach();
     return S_OK;
 }
@@ -289,11 +304,11 @@ HRESULT EditSession::MoveCaretToOffset(
 
     LONG shifted = 0;
     const LONG delta = static_cast<LONG>(offset);
-    hr = caretRange->ShiftStart(ec, delta, &shifted, nullptr);
+    hr = caretRange->ShiftEnd(ec, delta, &shifted, nullptr);
     if (FAILED(hr)) {
         return hr;
     }
-    hr = caretRange->Collapse(ec, TF_ANCHOR_START);
+    hr = caretRange->Collapse(ec, TF_ANCHOR_END);
     if (FAILED(hr)) {
         return hr;
     }
@@ -326,6 +341,7 @@ HRESULT EditSession::ApplyUpdateComposition(TfEditCookie ec) noexcept {
     if (FAILED(hr)) {
         return hr;
     }
+    m_textWritten = true;
 
     const std::size_t clampedCursor =
         std::min<std::size_t>(static_cast<std::size_t>(m_cursorPos), m_text.size());
@@ -359,6 +375,7 @@ HRESULT EditSession::ApplyCommitText(TfEditCookie ec) noexcept {
     if (FAILED(hr)) {
         return hr;
     }
+    m_textWritten = true;
 
     Microsoft::WRL::ComPtr<ITfRange> endRange;
     if (SUCCEEDED(range->Clone(&endRange)) && endRange) {
@@ -372,57 +389,19 @@ HRESULT EditSession::ApplyCommitText(TfEditCookie ec) noexcept {
     }
 
     hr = composition->EndComposition(ec);
-    m_textService->SetActiveComposition(nullptr);
+    if (SUCCEEDED(hr) && m_textService->ActiveComposition().Get() == composition.Get()) {
+        m_textService->SetActiveComposition(nullptr);
+    }
     return hr;
 }
 
 HRESULT EditSession::ApplyClearComposition(TfEditCookie ec) noexcept {
-    Microsoft::WRL::ComPtr<ITfComposition> composition = m_textService->ActiveComposition();
-    if (!composition) {
-        return S_OK;
-    }
-
-    Microsoft::WRL::ComPtr<ITfRange> range;
-    if (SUCCEEDED(composition->GetRange(&range)) && range) {
-        (void)range->SetText(ec, 0, L"", 0);
-        if (SUCCEEDED(range->Collapse(ec, TF_ANCHOR_START))) {
-            TF_SELECTION selection{};
-            selection.range = range.Get();
-            selection.style.ase = TF_AE_NONE;
-            selection.style.fInterimChar = FALSE;
-            (void)m_context->SetSelection(ec, 1, &selection);
-        }
-    }
-
-    const HRESULT hr = composition->EndComposition(ec);
-    m_textService->SetActiveComposition(nullptr);
-    return hr;
+    // Clearing is an empty replacement, with the same write/finish guarantees.
+    return m_target ? ApplyCommitText(ec) : E_ABORT;
 }
 
 HRESULT EditSession::ApplyEndCompositionKeepText(TfEditCookie ec) noexcept {
-    Microsoft::WRL::ComPtr<ITfComposition> composition = m_textService->ActiveComposition();
-    if (!composition) {
-        m_textService->SetActiveComposition(nullptr);
-        return S_OK;
-    }
-
-    Microsoft::WRL::ComPtr<ITfRange> range;
-    if (SUCCEEDED(composition->GetRange(&range)) && range) {
-        Microsoft::WRL::ComPtr<ITfRange> endRange;
-        if (SUCCEEDED(range->Clone(&endRange)) && endRange) {
-            if (SUCCEEDED(endRange->Collapse(ec, TF_ANCHOR_END))) {
-                TF_SELECTION selection{};
-                selection.range = endRange.Get();
-                selection.style.ase = TF_AE_NONE;
-                selection.style.fInterimChar = FALSE;
-                (void)m_context->SetSelection(ec, 1, &selection);
-            }
-        }
-    }
-
-    const HRESULT hr = composition->EndComposition(ec);
-    m_textService->SetActiveComposition(nullptr);
-    return hr;
+    return m_target ? m_target->EndComposition(ec) : S_OK;
 }
 
 } // namespace hallelujah::tsf

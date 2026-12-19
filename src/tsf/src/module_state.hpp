@@ -28,11 +28,8 @@ inline std::uint32_t AllocateSessionId() noexcept {
     return g_nextSessionId.fetch_add(1, std::memory_order_relaxed);
 }
 
+// A null module refers to the host executable, not the TSF DLL.
 inline std::wstring GetModuleFilePath(HMODULE module) {
-    if (module == nullptr) {
-        return {};
-    }
-
     std::wstring buffer(MAX_PATH, L'\0');
     for (;;) {
         const DWORD copied = ::GetModuleFileNameW(

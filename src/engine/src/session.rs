@@ -29,6 +29,8 @@ pub mod vk {
     pub const RETURN: u16 = 0x0D;
     pub const ESCAPE: u16 = 0x1B;
     pub const SPACE: u16 = 0x20;
+    pub const PAGE_UP: u16 = 0x21;
+    pub const PAGE_DOWN: u16 = 0x22;
     pub const LEFT: u16 = 0x25;
     pub const UP: u16 = 0x26;
     pub const RIGHT: u16 = 0x27;
@@ -299,7 +301,20 @@ impl InputSession {
             return SessionOutput::consumed_no_change(PanelSnapshot::default());
         }
 
-        // Ignore Ctrl / Alt / Win hotkeys (pass straight through).
+        // Cancel only the uncommitted word. Never steal native word deletion
+        // or undo while idle, nor Ctrl+Shift+Z (redo).
+        if self.is_composing()
+            && key.modifiers.ctrl()
+            && !key.modifiers.shift()
+            && !key.modifiers.alt()
+            && !key.modifiers.win()
+            && (key.vk == vk::BACK || key.vk == u16::from(b'Z'))
+        {
+            self.reset();
+            return SessionOutput::clear();
+        }
+
+        // Leave other shortcuts to the host.
         if key.modifiers.ctrl() || key.modifiers.alt() || key.modifiers.win() {
             return SessionOutput::pass_through(self.snapshot());
         }
@@ -325,7 +340,7 @@ impl InputSession {
                 }
                 return SessionOutput::pass_through(self.snapshot());
             }
-            vk::LEFT | vk::RIGHT | vk::UP | vk::DOWN => {
+            vk::LEFT | vk::RIGHT | vk::UP | vk::DOWN | vk::PAGE_UP | vk::PAGE_DOWN => {
                 if self.is_composing() && !self.candidates.is_empty() {
                     return self.handle_arrow(provider, key.vk);
                 }
@@ -387,6 +402,8 @@ impl InputSession {
             vk::RIGHT => self.grid.move_right(),
             vk::UP => self.grid.move_up(),
             vk::DOWN => self.grid.move_down(),
+            vk::PAGE_UP => self.grid.page(false),
+            vk::PAGE_DOWN => self.grid.page(true),
             _ => return SessionOutput::pass_through(self.snapshot()),
         }
         self.refresh_annotation(provider);
@@ -577,6 +594,62 @@ mod tests {
         let esc = session.handle_key(&provider, KeyInput::key_down(vk::ESCAPE, None));
         assert_eq!(esc.action, KeyAction::Clear);
         assert!(!session.is_composing());
+    }
+
+    #[test]
+    fn cancel_word_does_not_replay_next_commit() {
+        let mut session = InputSession::default();
+        for vk in [vk::BACK, u16::from(b'Z')] {
+            let cancel = KeyInput {
+                modifiers: KeyModifiers::CTRL,
+                ..KeyInput::key_down(vk, None)
+            };
+            for _ in 0..500 {
+                assert_eq!(
+                    session.handle_key(&FakeProvider, cancel).action,
+                    KeyAction::PassThrough
+                );
+                let mut commits = String::new();
+                for word in ["one", "a", "b", "c"] {
+                    for ch in word.chars() {
+                        session.handle_key(&FakeProvider, KeyInput::letter(ch));
+                    }
+                    if word == "a" {
+                        assert_eq!(
+                            session.handle_key(&FakeProvider, cancel).action,
+                            KeyAction::Clear
+                        );
+                    } else {
+                        let out =
+                            session.handle_key(&FakeProvider, KeyInput::key_down(vk::SPACE, None));
+                        assert_eq!(out.action, KeyAction::Commit);
+                        commits.push_str(&out.text);
+                    }
+                    assert!(!session.is_composing());
+                }
+                assert_eq!(commits, "one b c ");
+            }
+        }
+    }
+
+    #[test]
+    fn page_and_select_current_row_only_while_composing() {
+        let mut session = InputSession::default();
+        let page = KeyInput::key_down(vk::PAGE_DOWN, None);
+        assert_eq!(
+            session.handle_key(&FakeProvider, page).action,
+            KeyAction::PassThrough
+        );
+        session.handle_key(&FakeProvider, KeyInput::letter('a'));
+        assert_eq!(
+            session
+                .handle_key(&FakeProvider, page)
+                .snapshot
+                .active_index,
+            7
+        );
+        let out = session.handle_key(&FakeProvider, KeyInput::key_down(50, Some('2')));
+        assert_eq!(out.text, "about ");
     }
 
     #[test]

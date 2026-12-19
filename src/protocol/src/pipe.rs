@@ -61,6 +61,7 @@ mod imp {
     const ERROR_SEM_TIMEOUT: Dword = 121;
     const ERROR_PIPE_BUSY: Dword = 231;
     const ERROR_PIPE_CONNECTED: Dword = 535;
+    const ERROR_OPERATION_ABORTED: Dword = 995;
     const ERROR_IO_PENDING: Dword = 997;
 
     const WAIT_OBJECT_0: Dword = 0;
@@ -280,25 +281,33 @@ mod imp {
 
         // Cancel pending I/O and wait for completion so the stack OVERLAPPED and
         // caller buffer remain valid until the kernel releases them.
-        unsafe {
-            CancelIoEx(handle, overlapped);
-            let mut transferred: Dword = 0;
-            GetOverlappedResult(handle, overlapped, &mut transferred, TRUE);
+        // Cancellation can race a successful completion. Those bytes have
+        // already left the byte stream and must advance the frame cursor.
+        unsafe { CancelIoEx(handle, overlapped) };
+        let mut transferred = 0;
+        if unsafe { GetOverlappedResult(handle, overlapped, &mut transferred, TRUE) } != FALSE {
+            return Ok(transferred);
         }
-        if wait_res == WAIT_TIMEOUT {
+        let err = unsafe { GetLastError() };
+        if wait_res == WAIT_TIMEOUT && err == ERROR_OPERATION_ABORTED && transferred == 0 {
             Err(ProtocolError::Timeout)
         } else {
-            Err(last_os_error())
+            Err(ProtocolError::Io(io::Error::from_raw_os_error(err as i32)))
         }
     }
 
     fn read_exact_overlapped(
         handle: Handle,
-        mut buf: &mut [u8],
+        buf: &mut [u8],
+        filled: &mut usize,
         deadline: Option<Instant>,
     ) -> Result<(), ProtocolError> {
+        if *filled >= buf.len() {
+            return Ok(());
+        }
         let event = create_manual_event()?;
-        while !buf.is_empty() {
+        while *filled < buf.len() {
+            let buf = &mut buf[*filled..];
             let timeout_ms = remaining_timeout_ms(deadline)?;
             let mut overlapped = Overlapped::with_event(event.as_raw());
             let mut read_bytes: Dword = 0;
@@ -327,7 +336,7 @@ mod imp {
                     "named pipe closed before reading full frame",
                 )));
             }
-            buf = &mut buf[transferred..];
+            *filled += transferred;
         }
         Ok(())
     }
@@ -384,20 +393,36 @@ mod imp {
         Ok(rem.clamp(1, (INFINITE - 1) as u128) as Dword)
     }
 
-    fn read_frame_overlapped(
-        handle: Handle,
-        deadline: Option<Instant>,
-    ) -> Result<Vec<u8>, ProtocolError> {
-        let mut header = [0u8; FRAME_HEADER_LEN];
-        read_exact_overlapped(handle, &mut header, deadline)?;
-        let (payload_len, _, _) = decode_header(&header)?;
-        let mut frame = Vec::with_capacity(FRAME_HEADER_LEN + payload_len);
-        frame.extend_from_slice(&header);
-        frame.resize(FRAME_HEADER_LEN + payload_len, 0);
-        if payload_len > 0 {
-            read_exact_overlapped(handle, &mut frame[FRAME_HEADER_LEN..], deadline)?;
+    /// A poll timeout never resets the per-connection frame cursor.
+    #[derive(Default)]
+    struct FrameReader {
+        bytes: Vec<u8>,
+        filled: usize,
+    }
+
+    impl FrameReader {
+        fn read(
+            &mut self,
+            handle: Handle,
+            deadline: Option<Instant>,
+        ) -> Result<&[u8], ProtocolError> {
+            if self.filled == 0 {
+                self.bytes.resize(FRAME_HEADER_LEN, 0);
+            }
+            if self.bytes.len() == FRAME_HEADER_LEN {
+                read_exact_overlapped(handle, &mut self.bytes, &mut self.filled, deadline)?;
+                let header = self
+                    .bytes
+                    .as_slice()
+                    .try_into()
+                    .expect("fixed header length");
+                let (payload_len, _, _) = decode_header(header)?;
+                self.bytes.resize(FRAME_HEADER_LEN + payload_len, 0);
+            }
+            read_exact_overlapped(handle, &mut self.bytes, &mut self.filled, deadline)?;
+            self.filled = 0;
+            Ok(&self.bytes)
         }
-        Ok(frame)
     }
 
     fn sid_to_string(sid: *mut c_void) -> Option<String> {
@@ -577,6 +602,7 @@ mod imp {
     pub struct NamedPipeServer {
         handle: OwnedHandle,
         pipe_name: String,
+        reader: FrameReader,
     }
 
     impl NamedPipeServer {
@@ -605,6 +631,7 @@ mod imp {
             Ok(Self {
                 handle: OwnedHandle(raw),
                 pipe_name: pipe_name.to_owned(),
+                reader: FrameReader::default(),
             })
         }
 
@@ -652,20 +679,20 @@ mod imp {
         }
 
         /// Disconnect the current client so this instance can accept a new connection.
-        pub fn disconnect(&self) {
+        pub fn disconnect(&mut self) {
+            self.reader = FrameReader::default();
             unsafe {
                 DisconnectNamedPipe(self.handle.as_raw());
             }
         }
 
-        /// Read and decode one [`PipeRequest`] from the connected client.
+        /// Only a timeout is resumable. Disconnect on any other read error.
         pub fn read_request(
-            &self,
+            &mut self,
             timeout: Option<Duration>,
         ) -> Result<PipeRequest, ProtocolError> {
             let deadline = timeout.map(|d| Instant::now() + d);
-            let frame = read_frame_overlapped(self.handle.as_raw(), deadline)?;
-            decode_request(&frame)
+            decode_request(self.reader.read(self.handle.as_raw(), deadline)?)
         }
 
         /// Encode and write one [`PipeResponse`] to the connected client.
@@ -683,6 +710,7 @@ mod imp {
     /// Windows Named Pipe client with strict timeout and fail-open behavior.
     pub struct NamedPipeClient {
         handle: OwnedHandle,
+        failed: std::cell::Cell<bool>,
     }
 
     impl NamedPipeClient {
@@ -706,6 +734,7 @@ mod imp {
                 if raw != INVALID_HANDLE_VALUE && !raw.is_null() {
                     return Ok(Self {
                         handle: OwnedHandle(raw),
+                        failed: std::cell::Cell::new(false),
                     });
                 }
 
@@ -742,9 +771,84 @@ mod imp {
         ) -> Result<PipeResponse, ProtocolError> {
             let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
             let frame = encode_request(request)?;
+            // No request IDs on v1: after a failed exchange a delayed response
+            // must never be associated with a later request.
+            if self.failed.replace(true) {
+                return Err(ProtocolError::Io(io::ErrorKind::NotConnected.into()));
+            }
             write_all_overlapped(self.handle.as_raw(), &frame, Some(deadline))?;
-            let resp_frame = read_frame_overlapped(self.handle.as_raw(), Some(deadline))?;
-            decode_response(&resp_frame)
+            let response = decode_response(
+                FrameReader::default().read(self.handle.as_raw(), Some(deadline))?,
+            )?;
+            self.failed.set(false);
+            Ok(response)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn partial_request_survives_idle_polls_and_back_to_back_frames() {
+            let name = format!(r"\\.\pipe\Hallelujah-fragments-{}", std::process::id());
+            let mut server = NamedPipeServer::create(&name).unwrap();
+            let client = NamedPipeClient::connect(&name, 500).unwrap();
+            let timeout = Some(Duration::from_secs(1));
+            server.accept(timeout).unwrap();
+            let send = |data: &[u8]| {
+                write_all_overlapped(client.handle.as_raw(), data, None).unwrap();
+            };
+            let frame = encode_request(&PipeRequest::Ping { seq: 17 }).unwrap();
+            let next = encode_request(&PipeRequest::Ping { seq: 18 }).unwrap();
+            for split in 1..frame.len() {
+                send(&frame[..split]);
+                for _ in 0..2 {
+                    assert!(matches!(
+                        server.read_request(Some(Duration::from_millis(3))),
+                        Err(ProtocolError::Timeout)
+                    ));
+                }
+                send(&frame[split..]);
+                send(&next);
+                assert_eq!(
+                    server.read_request(timeout).unwrap(),
+                    PipeRequest::Ping { seq: 17 }
+                );
+                assert_eq!(
+                    server.read_request(timeout).unwrap(),
+                    PipeRequest::Ping { seq: 18 }
+                );
+            }
+            // A disconnect in the middle of a body must not poison the next connection.
+            send(&frame[..FRAME_HEADER_LEN + 1]);
+            assert!(matches!(
+                server.read_request(Some(Duration::from_millis(5))),
+                Err(ProtocolError::Timeout)
+            ));
+            drop(client);
+            server.disconnect();
+            let second = std::thread::spawn(move || {
+                let until = Instant::now() + Duration::from_secs(1);
+                loop {
+                    match NamedPipeClient::connect(&name, 500) {
+                        Ok(client) => return client,
+                        Err(ProtocolError::Io(e))
+                            if e.kind() == io::ErrorKind::NotFound && Instant::now() < until =>
+                        {
+                            std::thread::yield_now()
+                        }
+                        Err(e) => panic!("reconnect failed: {e}"),
+                    }
+                }
+            });
+            server.accept(timeout).unwrap();
+            let second = second.join().unwrap();
+            write_all_overlapped(second.handle.as_raw(), &next, None).unwrap();
+            assert_eq!(
+                server.read_request(timeout).unwrap(),
+                PipeRequest::Ping { seq: 18 }
+            );
         }
     }
 }

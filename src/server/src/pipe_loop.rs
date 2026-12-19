@@ -248,7 +248,7 @@ fn request_session_id(request: &PipeRequest) -> Option<u32> {
 
 fn serve_client<U: UiSink>(
     client_seq: u64,
-    server: NamedPipeServer,
+    mut server: NamedPipeServer,
     dispatcher: &ServerDispatcher<U>,
     shutdown: &AtomicBool,
     poll_interval: Duration,
@@ -267,6 +267,9 @@ fn serve_client<U: UiSink>(
             }
             Err(err) => {
                 disconnect_reason = "protocol_error";
+                if let Some(log) = logger {
+                    log.log("pipe", &format!("client#{client_seq} decode failed: {err}"));
+                }
                 let resp = PipeResponse::Error {
                     code: 400,
                     message: err.to_string(),
@@ -280,7 +283,7 @@ fn serve_client<U: UiSink>(
             observed_sessions.insert(session_id);
         }
 
-        let response = dispatcher.handle_request(request);
+        let response = dispatcher.handle_client_request(client_seq, request);
         if server
             .write_response(&response, Some(Duration::from_millis(200)))
             .is_err()
@@ -292,7 +295,7 @@ fn serve_client<U: UiSink>(
 
     let mut session_ids: Vec<u32> = observed_sessions.into_iter().collect();
     session_ids.sort_unstable();
-    let cleaned_sessions = dispatcher.handle_client_disconnect(&session_ids);
+    let cleaned_sessions = dispatcher.disconnect_sessions(client_seq, &session_ids);
 
     if let Some(log) = logger {
         log.log(
@@ -303,7 +306,7 @@ fn serve_client<U: UiSink>(
         );
     }
 
-    let _ = server.flush();
+    // FlushFileBuffers can block shutdown indefinitely if a client stops reading.
     server.disconnect();
 }
 

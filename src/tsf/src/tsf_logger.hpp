@@ -70,10 +70,9 @@ public:
 
             std::wstring flagPath;
             {
-                AcquireSRWLockExclusive(&s_lock);
+                ExclusiveLock guard;
                 EnsurePathsLocked();
                 flagPath = s_flagPath;
-                ReleaseSRWLockExclusive(&s_lock);
             }
 
             if (flagPath.empty()) {
@@ -132,10 +131,12 @@ public:
             const DWORD bytesToWrite = static_cast<DWORD>(
                 (static_cast<std::size_t>(lineLen) < sizeof(line)) ? lineLen : (sizeof(line) - 1));
 
-            AcquireSRWLockExclusive(&s_lock);
-            EnsurePathsLocked();
-            const bool wroteFile = AppendToFileLocked(line, bytesToWrite);
-            ReleaseSRWLockExclusive(&s_lock);
+            bool wroteFile;
+            {
+                ExclusiveLock guard;
+                EnsurePathsLocked();
+                wroteFile = AppendToFileLocked(line, bytesToWrite);
+            }
 
             if (!wroteFile) {
                 OutputDebugFallback(line, static_cast<int>(bytesToWrite));
@@ -145,6 +146,13 @@ public:
     }
 
 private:
+    struct ExclusiveLock {
+        ExclusiveLock() noexcept { AcquireSRWLockExclusive(&s_lock); }
+        ~ExclusiveLock() noexcept { ReleaseSRWLockExclusive(&s_lock); }
+        ExclusiveLock(const ExclusiveLock&) = delete;
+        ExclusiveLock& operator=(const ExclusiveLock&) = delete;
+    };
+    static constexpr LONGLONG kMaxLogBytes = 8 * 1024 * 1024;
     static constexpr ULONGLONG kFlagCheckIntervalMs = 2000;
 
     static void EnsurePathsLocked() {
@@ -174,8 +182,8 @@ private:
 
         HANDLE file = ::CreateFileW(
             s_logPath.c_str(),
-            FILE_APPEND_DATA,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_APPEND_DATA | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ,
             nullptr,
             OPEN_ALWAYS,
             FILE_ATTRIBUTE_NORMAL,
@@ -186,8 +194,8 @@ private:
                 (void)::CreateDirectoryW(s_logsDir.c_str(), nullptr);
                 file = ::CreateFileW(
                     s_logPath.c_str(),
-                    FILE_APPEND_DATA,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    FILE_APPEND_DATA | FILE_READ_ATTRIBUTES,
+                    FILE_SHARE_READ,
                     nullptr,
                     OPEN_ALWAYS,
                     FILE_ATTRIBUTE_NORMAL,
@@ -198,6 +206,11 @@ private:
             return false;
         }
 
+        LARGE_INTEGER size{};
+        if (!::GetFileSizeEx(file, &size) || size.QuadPart > kMaxLogBytes - length) {
+            ::CloseHandle(file);
+            return true; // Preserve existing diagnostics without growing the file.
+        }
         DWORD written = 0;
         const BOOL ok = ::WriteFile(file, data, length, &written, nullptr);
         ::CloseHandle(file);

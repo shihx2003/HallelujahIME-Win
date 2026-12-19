@@ -54,6 +54,7 @@ public:
 
     const CaretSnapshot& Caret() const noexcept { return m_caret; }
     bool CaretNeedsLayoutRetry() const noexcept { return m_caretNoLayout; }
+    bool TextWritten() const noexcept { return m_textWritten; }
 
     // Queries caret bounds anchored at composition start (acpStart) when composing,
     // via ITfContextView::GetTextExt with GetGUIThreadInfo fallback when not TF_E_NOLAYOUT.
@@ -74,6 +75,8 @@ private:
     std::atomic<ULONG> m_refCount{1};
     Microsoft::WRL::ComPtr<TextService> m_textService;
     Microsoft::WRL::ComPtr<ITfContext> m_context;
+    Microsoft::WRL::ComPtr<ITfComposition> m_target;
+    bool m_textWritten = false;
     EditOperation m_operation;
     std::wstring m_text;
     std::uint16_t m_cursorPos = 0;

@@ -66,9 +66,14 @@ public:
 
     // Composition helpers used by EditSession.
     Microsoft::WRL::ComPtr<ITfComposition> ActiveComposition() const noexcept { return m_composition; }
-    void SetActiveComposition(ITfComposition* composition) noexcept {
+    ITfContext* CompositionContext() const noexcept { return m_compositionContext.Get(); }
+    void SetActiveComposition(ITfComposition* composition, ITfContext* owner = nullptr) noexcept {
         m_composition = composition;
+        m_compositionContext = owner;
         m_isComposing = (composition != nullptr);
+        if (!composition) {
+            m_pendingCaretUpdate = false;
+        }
     }
     bool IsComposing() const noexcept { return m_isComposing; }
     void SetPendingCaretUpdate(bool pending) noexcept { m_pendingCaretUpdate = pending; }
@@ -83,6 +88,9 @@ public:
     std::uint32_t SessionId() const noexcept { return m_sessionId; }
 
 private:
+#ifdef HALLELUJAH_TSF_TEST
+    friend struct TextServiceTest;
+#endif
     bool EnsureConnected(bool sendActivate) noexcept;
     HRESULT AdviseThreadMgrEventSink() noexcept;
     void UnadviseThreadMgrEventSink() noexcept;
@@ -92,7 +100,10 @@ private:
     void UnadviseTextLayoutSink() noexcept;
     void UpdateTextLayoutSinkForDocMgr(ITfDocumentMgr* docMgr) noexcept;
     void NotifyFocusLostAndResetComposition() noexcept;
-    void CommitStaleCompositionOnFailOpen(ITfContext* pic) noexcept;
+    void FinishComposition() noexcept;
+    void FailOpen(UINT vk, std::uint8_t modifiers) noexcept;
+    bool WantsKey(ITfContext* context, UINT vk, UINT scanCode, const BYTE keys[256],
+                  std::uint8_t modifiers) noexcept;
     HRESULT RequestCaretQuerySession(ITfContext* pic, bool async) noexcept;
     HRESULT ApplyKeyResponse(
         ITfContext* pic,
@@ -103,6 +114,7 @@ private:
     std::atomic<ULONG> m_refCount{1};
     Microsoft::WRL::ComPtr<ITfThreadMgr> m_threadMgr;
     Microsoft::WRL::ComPtr<ITfComposition> m_composition;
+    Microsoft::WRL::ComPtr<ITfContext> m_compositionContext;
     Microsoft::WRL::ComPtr<ITfContext> m_layoutSinkContext;
     TfClientId m_clientId = TF_CLIENTID_NULL;
     DWORD m_threadMgrEventSinkCookie = TF_INVALID_COOKIE;
@@ -113,6 +125,8 @@ private:
     std::string m_processName;
     bool m_sessionActivatedSent = false;
     bool m_isComposing = false;
+    bool m_backendComposing = false;
+    bool m_bypassUntilBoundary = false;
     bool m_pendingCaretUpdate = false;
     ULONGLONG m_lastConnectFailTick = 0;
 

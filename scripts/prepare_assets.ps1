@@ -43,9 +43,13 @@ foreach ($asset in $assetFiles) {
         throw "Upstream asset unexpectedly small ($($srcItem.Length) bytes): $srcPath"
     }
 
-    Copy-Item -LiteralPath $srcPath -Destination $dstPath -Force
-
     $srcHash = (Get-FileHash -LiteralPath $srcPath -Algorithm SHA256).Hash
+    if ((Test-Path -LiteralPath $dstPath -PathType Leaf) -and
+        (Get-FileHash -LiteralPath $dstPath -Algorithm SHA256).Hash -eq $srcHash) {
+        Write-Host "[OK] $($asset.Name) unchanged (SHA256=$srcHash)"
+        continue
+    }
+    Copy-Item -LiteralPath $srcPath -Destination $dstPath -Force
     $dstHash = (Get-FileHash -LiteralPath $dstPath -Algorithm SHA256).Hash
     if ($srcHash -ne $dstHash) {
         throw "SHA-256 mismatch after copying $($asset.Name): expected $srcHash, got $dstHash"

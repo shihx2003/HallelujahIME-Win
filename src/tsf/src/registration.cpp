@@ -277,6 +277,9 @@ HRESULT UnregisterCategories() noexcept {
 
 HRESULT RegisterServer() noexcept {
     try {
+        if (g_hModule == nullptr) {
+            return E_UNEXPECTED;
+        }
         const std::wstring modulePath = GetModuleFilePath(g_hModule);
         if (modulePath.empty()) {
             return HRESULT_FROM_WIN32(::GetLastError());

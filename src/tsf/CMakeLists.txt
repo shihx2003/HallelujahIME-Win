@@ -62,3 +62,20 @@ target_link_libraries(HallelujahTsf PRIVATE
     shell32
     uuid
 )
+
+# Exercise the same edit and key paths without loading/registering the DLL.
+add_executable(TsfRegression EXCLUDE_FROM_ALL
+    ../../tests/tsf_regression.cpp
+    src/edit_session.cpp
+    src/key_event_sink.cpp
+    src/text_service.cpp
+    ../protocol/cpp/protocol.cpp
+    ../protocol/cpp/pipe_client.cpp
+)
+set_target_properties(TsfRegression PROPERTIES
+    CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_include_directories(TsfRegression PRIVATE src ../protocol/cpp)
+target_compile_definitions(TsfRegression PRIVATE HALLELUJAH_TSF_TEST
+    $<TARGET_PROPERTY:HallelujahTsf,COMPILE_DEFINITIONS>)
+target_compile_options(TsfRegression PRIVATE $<TARGET_PROPERTY:HallelujahTsf,COMPILE_OPTIONS>)
+target_link_libraries(TsfRegression PRIVATE ole32 oleaut32 advapi32 user32 uuid)

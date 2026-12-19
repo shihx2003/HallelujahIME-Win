@@ -143,6 +143,24 @@ impl GridState {
         self.clamp_visible_window();
     }
 
+    /// Move by one viewport, keeping the column when the last row allows it.
+    pub fn page(&mut self, forward: bool) {
+        if self.candidate_count == 0 {
+            return;
+        }
+        self.expanded = true;
+        if forward {
+            self.active_row = (self.active_row + VISIBLE_ROWS).min(self.total_rows() - 1);
+            self.visible_row_offset = (self.visible_row_offset + VISIBLE_ROWS)
+                .min(self.total_rows().saturating_sub(VISIBLE_ROWS));
+        } else {
+            self.active_row = self.active_row.saturating_sub(VISIBLE_ROWS);
+            self.visible_row_offset = self.visible_row_offset.saturating_sub(VISIBLE_ROWS);
+        }
+        self.clamp_column();
+        self.clamp_visible_window();
+    }
+
     /// Cycles right within the active row.
     pub fn move_right(&mut self) {
         let columns = self.column_count_for_row(self.active_row);
@@ -190,6 +208,20 @@ impl GridState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paging_clamps_to_partial_final_row() {
+        let mut grid = GridState::new(52, 5);
+        grid.move_left();
+        grid.page(true);
+        assert_eq!((grid.selected_index(), grid.visible_row_offset()), (29, 5));
+        grid.page(true);
+        assert_eq!((grid.selected_index(), grid.visible_row_offset()), (51, 6));
+        assert_eq!(grid.index_for_digit(3), None);
+        grid.page(false);
+        grid.page(false);
+        assert_eq!((grid.selected_index(), grid.visible_row_offset()), (1, 0));
+    }
 
     #[test]
     fn columns_are_clamped() {

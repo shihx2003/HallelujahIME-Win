@@ -1,4 +1,5 @@
 #include "text_service.hpp"
+#include "key_policy.hpp"
 #include "tsf_logger.hpp"
 
 #include <utility>
@@ -82,8 +83,6 @@ bool IsNavigationOrFunctionKey(UINT vk) noexcept {
     case VK_TAB:
     case VK_HOME:
     case VK_END:
-    case VK_PRIOR:
-    case VK_NEXT:
     case VK_DELETE:
     case VK_INSERT:
         return true;
@@ -109,9 +108,8 @@ bool ShouldEatKeyLocal(
         return false;
     }
 
-    // With CTRL held, pass through ALL host shortcuts except Ctrl+` (VK_OEM_3).
     if (hasCtrl) {
-        return vk == VK_OEM_3;
+        return vk == VK_OEM_3 || (isComposing && IsCancelChord(vk, modifiers));
     }
 
     // When not composing, only intercept ASCII letters (A-Z) with no Ctrl/Alt/Win.
@@ -130,6 +128,8 @@ bool ShouldEatKeyLocal(
     }
 
     switch (vk) {
+    case VK_PRIOR:
+    case VK_NEXT:
     case VK_SPACE:
     case VK_RETURN:
     case VK_BACK:
@@ -215,119 +215,115 @@ STDMETHODIMP TextService::OnSetFocus(BOOL fForeground) noexcept {
     return S_OK;
 }
 
+bool TextService::WantsKey(
+    ITfContext* context, UINT vk, UINT scanCode, const BYTE keys[256],
+    std::uint8_t modifiers) noexcept {
+    if (m_bypassUntilBoundary) {
+        // Native keys may only reach OnTestKeyDown. Observe boundaries here
+        // without issuing edits, dispatching KeyEvent, or swallowing the delimiter.
+        if (IsWordBoundary(vk, modifiers)) {
+            m_bypassUntilBoundary = false;
+        }
+        return false;
+    }
+    if (m_isComposing && FinishBeforeHostKey(vk, modifiers)) {
+        return true;
+    }
+    if (!ShouldEatKeyLocal(m_isComposing, vk, scanCode, keys, modifiers)) {
+        return false;
+    }
+    if (m_isComposing) {
+        // OnKeyDown must finish the old composition even after a caret IPC failure.
+        return true;
+    }
+    TF_STATUS status{};
+    if (!context || (SUCCEEDED(context->GetStatus(&status)) &&
+                     (status.dwDynamicFlags & TF_SD_READONLY)) || !EnsureConnected(true)) {
+        m_bypassUntilBoundary = IsLetterKey(vk);
+        return false;
+    }
+    return true;
+}
+
+void TextService::FailOpen(UINT vk, std::uint8_t modifiers) noexcept {
+    // Disconnect also discards the backend's speculative key. Never wait for
+    // a second round trip on a failing connection.
+    m_pipeClient.Disconnect();
+    m_sessionActivatedSent = false;
+    m_backendComposing = false;
+    m_bypassUntilBoundary = !IsWordBoundary(vk, modifiers) && (m_isComposing || IsLetterKey(vk));
+    FinishComposition();
+}
+
 STDMETHODIMP TextService::OnTestKeyDown(
-    ITfContext* /*pic*/,
-    WPARAM wParam,
-    LPARAM lParam,
-    BOOL* pfEaten) noexcept {
-    if (pfEaten == nullptr) {
+    ITfContext* pic, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) noexcept {
+    if (!pfEaten) {
         return E_POINTER;
     }
-    *pfEaten = FALSE;
-
-    try {
-        BYTE keyState[256] = {};
-        std::uint8_t modifiers = protocol::key_modifiers::kNone;
-        CaptureLiveKeyboardState(keyState, modifiers);
-
-        const UINT vk = static_cast<UINT>(wParam);
-        const UINT scanCode = static_cast<UINT>((lParam >> 16) & 0xFF);
-        const bool shouldEat = ShouldEatKeyLocal(m_isComposing, vk, scanCode, keyState, modifiers);
-        if (!shouldEat) {
-            return S_OK;
-        }
-
-        // Lazy connect only (SessionActivate, NEVER KeyEvent).
-        // If backend is offline, pass through immediately with zero latency.
-        (void)EnsureConnected(true);
-        if (!m_pipeClient.IsConnected()) {
-            TsfLogger::Log(
-                "OnTestKeyDown vk=0x%02X mods=0x%02X comp=%d eaten=0 reason=offline",
-                vk,
-                static_cast<unsigned>(modifiers),
-                m_isComposing ? 1 : 0);
-            return S_OK;
-        }
-
-        *pfEaten = TRUE;
-        TsfLogger::Log(
-            "OnTestKeyDown vk=0x%02X mods=0x%02X comp=%d eaten=1",
-            vk,
-            static_cast<unsigned>(modifiers),
-            m_isComposing ? 1 : 0);
-        return S_OK;
-    } catch (...) {
-        *pfEaten = FALSE;
-        return S_OK;
-    }
+    BYTE keys[256]{};
+    std::uint8_t modifiers{};
+    CaptureLiveKeyboardState(keys, modifiers);
+    *pfEaten = WantsKey(pic, static_cast<UINT>(wParam),
+        static_cast<UINT>((lParam >> 16) & 0xFF), keys, modifiers) ? TRUE : FALSE;
+    return S_OK;
 }
 
 STDMETHODIMP TextService::OnKeyDown(
-    ITfContext* pic,
-    WPARAM wParam,
-    LPARAM lParam,
-    BOOL* pfEaten) noexcept {
-    if (pfEaten == nullptr) {
+    ITfContext* pic, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) noexcept {
+    if (!pfEaten) {
         return E_POINTER;
     }
     *pfEaten = FALSE;
-
+    const UINT vk = static_cast<UINT>(wParam);
+    BYTE keys[256]{};
+    std::uint8_t modifiers{};
+    CaptureLiveKeyboardState(keys, modifiers);
     try {
-        BYTE keyState[256] = {};
-        std::uint8_t modifiers = protocol::key_modifiers::kNone;
-        CaptureLiveKeyboardState(keyState, modifiers);
-
-        const UINT vk = static_cast<UINT>(wParam);
-        const UINT scanCode = static_cast<UINT>((lParam >> 16) & 0xFF);
-        if (!ShouldEatKeyLocal(m_isComposing, vk, scanCode, keyState, modifiers)) {
+        if (!WantsKey(pic, vk, static_cast<UINT>((lParam >> 16) & 0xFF), keys, modifiers)) {
             return S_OK;
         }
-
-        const protocol::KeyEventRequest req =
-            BuildKeyEventRequest(m_sessionId, wParam, lParam, true, keyState, modifiers);
+        if (m_isComposing && FinishBeforeHostKey(vk, modifiers)) {
+            NotifyFocusLostAndResetComposition();
+            return S_OK;
+        }
+        TF_STATUS status{};
+        if (!pic || (m_isComposing && (pic != m_compositionContext.Get() ||
+                !m_pipeClient.IsConnected() ||
+                (SUCCEEDED(pic->GetStatus(&status)) && (status.dwDynamicFlags & TF_SD_READONLY))))) {
+            FailOpen(vk, modifiers);
+            return S_OK;
+        }
+        const auto req = BuildKeyEventRequest(m_sessionId, wParam, lParam, true, keys, modifiers);
         protocol::PipeResponse response;
-        const std::int64_t ipcStartQpc = TsfLogger::QpcNow();
-        if (!SendRequest(req, response, true)) {
-            const std::int64_t ipcUs = TsfLogger::ElapsedUs(ipcStartQpc);
-            CommitStaleCompositionOnFailOpen(pic);
-            TsfLogger::Log(
-                "OnKeyDown vk=0x%02X mods=0x%02X comp=%d eaten=0 action=fail_open ipc_us=%lld",
-                vk,
-                static_cast<unsigned>(modifiers),
-                m_isComposing ? 1 : 0,
-                static_cast<long long>(ipcUs));
+        const auto start = TsfLogger::QpcNow();
+        const bool sent = SendRequest(req, response, false);
+        const auto elapsed = TsfLogger::ElapsedUs(start);
+        const auto* key = sent ? std::get_if<protocol::KeyResponse>(&response) : nullptr;
+        if (!key) {
+            FailOpen(vk, modifiers);
             return S_OK;
         }
-        const std::int64_t ipcUs = TsfLogger::ElapsedUs(ipcStartQpc);
-
-        const auto* keyResp = std::get_if<protocol::KeyResponse>(&response);
-        if (keyResp == nullptr) {
-            CommitStaleCompositionOnFailOpen(pic);
-            TsfLogger::Log(
-                "OnKeyDown vk=0x%02X mods=0x%02X comp=%d eaten=0 action=bad_resp ipc_us=%lld",
-                vk,
-                static_cast<unsigned>(modifiers),
-                m_isComposing ? 1 : 0,
-                static_cast<long long>(ipcUs));
-            return S_OK;
+        if (key->action == protocol::KeyAction::UpdateComposition) {
+            m_backendComposing = true;
+        } else if (key->action == protocol::KeyAction::Commit ||
+                   key->action == protocol::KeyAction::Clear) {
+            m_backendComposing = false;
         }
-
-        const bool prevComposing = m_isComposing;
-        const HRESULT hr = ApplyKeyResponse(pic, *keyResp, pfEaten);
-        TsfLogger::Log(
-            "OnKeyDown vk=0x%02X mods=0x%02X comp=%d eaten=%d action=%u ipc_us=%lld hr=0x%08lX",
-            vk,
-            static_cast<unsigned>(modifiers),
-            prevComposing ? 1 : 0,
-            *pfEaten ? 1 : 0,
-            static_cast<unsigned>(keyResp->action),
-            static_cast<long long>(ipcUs),
+        const HRESULT hr = ApplyKeyResponse(pic, *key, pfEaten);
+        if (FAILED(hr)) {
+            FailOpen(vk, modifiers);
+        } else if (key->action == protocol::KeyAction::PassThrough && m_isComposing) {
+            NotifyFocusLostAndResetComposition();
+        }
+        TsfLogger::Log("OnKeyDown session=%u comp=%d eaten=%d action=%u ipc_us=%lld hr=0x%08lX",
+            m_sessionId, m_isComposing ? 1 : 0, *pfEaten ? 1 : 0,
+            static_cast<unsigned>(key->action), static_cast<long long>(elapsed),
             static_cast<unsigned long>(hr));
-        return hr;
     } catch (...) {
-        *pfEaten = FALSE;
-        return S_OK;
+        FailOpen(vk, modifiers);
     }
+    // TSF receives the consumption decision even if RequestEditSession failed.
+    return S_OK;
 }
 
 STDMETHODIMP TextService::OnTestKeyUp(
