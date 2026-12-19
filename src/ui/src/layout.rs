@@ -330,7 +330,7 @@ pub fn compute_panel_layout(
             let desired_footer_w = footer_unwrapped_width.max(0.0) + FOOTER_PADDING_X * 2.0;
             let width = base_panel_width.max(desired_footer_w.min(max_footer_w));
             let wrap_width = (width - FOOTER_PADDING_X * 2.0).max(1.0);
-            let text_h = footer_height_for_wrap_width(wrap_width).max(16.0);
+            let text_h = footer_height_for_wrap_width(wrap_width).max(20.0);
             let div_y = grid_bottom + FOOTER_TOP_GAP;
             let f_y = div_y + FOOTER_DIVIDER_HEIGHT;
             let f_h = FOOTER_PADDING_TOP + text_h + FOOTER_PADDING_BOTTOM;
@@ -464,6 +464,7 @@ mod tests {
         assert_eq!(layout.cells[0].digit, Some(1));
         assert_eq!(layout.cells[6].digit, Some(7));
         assert!(layout.footer_rect.is_some());
+        assert!(layout.footer_text_rect.unwrap().height >= 20.0);
         assert!(layout.divider_y.is_some());
         assert!(
             layout.width >= 7.0 * (60.0 + CELL_PADDING_X * 2.0 + CELL_GAP_X) + PANEL_PADDING * 2.0

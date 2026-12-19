@@ -248,12 +248,21 @@ impl Engine {
         self.dictionary.as_ref()?.get_annotation(word)
     }
 
-    /// `cedict_pinyin` reverse lookup.
+    /// Preserve upstream ordering. Local aliases are suggestions, never substitutions.
     pub fn pinyin_candidates(&self, pinyin: &str) -> Vec<String> {
-        self.dictionary
+        let mut words = self
+            .dictionary
             .as_ref()
             .map(|dictionary| dictionary.get_pinyin_candidates(pinyin))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        for line in include_str!("../../../assets/pinyin_aliases.tsv").lines() {
+            if let Some((alias, word)) = line.split_once('\t') {
+                if alias.eq_ignore_ascii_case(pinyin) && !words.iter().any(|w| w == word) {
+                    words.push(word.to_owned());
+                }
+            }
+        }
+        words
     }
 
     /// Spelling corrections of the lower-case `input` (empty until ready).

@@ -28,7 +28,7 @@ use crate::Theme;
 
 const WORD_FONT_SIZE: f32 = 14.0;
 const NUMBER_FONT_SIZE: f32 = 11.0;
-const DETAIL_FONT_SIZE: f32 = 12.0;
+const DETAIL_FONT_SIZE: f32 = 14.0;
 const NUMBER_GAP_DIP: f32 = 5.0;
 
 /// Convert `0xRRGGBB` hex color + alpha into Direct2D `D2D1_COLOR_F`.
@@ -76,7 +76,6 @@ struct CachedBrushes {
 impl CachedBrushes {
     fn create(rt: &ID2D1HwndRenderTarget, theme: &Theme) -> WinResult<Self> {
         let hover_hex = lerp_rgb(theme.background, theme.pill, 0.55);
-        let annotation_hex = lerp_rgb(theme.word, theme.background, 0.28);
         // SAFETY: `rt` is a valid live render target on the UI thread.
         unsafe {
             Ok(Self {
@@ -89,7 +88,7 @@ impl CachedBrushes {
                     .CreateSolidColorBrush(&rgb_to_colorf(theme.number_active, 1.0), None)?,
                 pill: rt.CreateSolidColorBrush(&rgb_to_colorf(theme.pill, 1.0), None)?,
                 pill_hover: rt.CreateSolidColorBrush(&rgb_to_colorf(hover_hex, 1.0), None)?,
-                annotation: rt.CreateSolidColorBrush(&rgb_to_colorf(annotation_hex, 1.0), None)?,
+                annotation: rt.CreateSolidColorBrush(&rgb_to_colorf(theme.word, 1.0), None)?,
             })
         }
     }
@@ -371,9 +370,9 @@ impl Renderer {
                                 let mut m = DWRITE_TEXT_METRICS::default();
                                 tmp.GetMetrics(&mut m).ok().map(|()| m.height.ceil())
                             })
-                            .unwrap_or(16.0)
+                            .unwrap_or(20.0)
                     } else {
-                        16.0
+                        20.0
                     }
                 }
             },

@@ -65,6 +65,17 @@ fn real_dictionary_core_flows() {
         "suanfa candidates: {suanfa:?}"
     );
 
+    for spelling in ["shuiwen", "shuiwenxue", "shuixue"] {
+        let words = engine.candidates(spelling);
+        assert_eq!(words[0].word, spelling);
+        assert!(
+            words
+                .iter()
+                .any(|item| item.word == "hydrology" && item.source == CandidateSource::Pinyin),
+            "{spelling}: {words:?}"
+        );
+    }
+
     // 3. `kerrage` / `cerrage` -> includes `courage` (phonex fuzzy sound).
     for typo in ["kerrage", "cerrage"] {
         let suggestions = engine.candidates(typo);
