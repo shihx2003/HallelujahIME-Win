@@ -59,6 +59,7 @@ fn build_snapshot(
             translations: gloss.iter().map(|s| (*s).to_string()).collect(),
         });
     PanelSnapshot {
+        revision: 0,
         preedit: "alg".to_string(),
         candidates,
         active_index,
@@ -123,14 +124,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         match rx.recv_timeout(timeout) {
-            Ok(UiEvent::CandidateClicked { index }) => {
+            Ok(UiEvent::CandidateClicked { index, .. }) => {
                 if index < entries.len() {
                     active_index = index;
                     println!("Clicked candidate #{}: {}", index + 1, entries[index].0);
                     handle.update_panel(build_snapshot(&entries, active_index, expanded), None);
                 }
             }
-            Ok(UiEvent::CandidateHovered { index }) => {
+            Ok(UiEvent::CandidateHovered { index: None, .. }) => {}
+            Ok(UiEvent::CandidateHovered {
+                index: Some(index), ..
+            }) => {
                 if let Some((word, ..)) = entries.get(index) {
                     println!("Hovered candidate #{}: {}", index + 1, word);
                 }

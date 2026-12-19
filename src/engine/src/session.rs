@@ -255,6 +255,7 @@ impl InputSession {
             };
         }
         PanelSnapshot {
+            revision: 0,
             preedit: self.active_word().to_owned(),
             candidates: self.candidates.clone(),
             active_index: self.grid.selected_index(),
@@ -408,6 +409,14 @@ impl InputSession {
         }
         self.refresh_annotation(provider);
         SessionOutput::update_composition(self.snapshot())
+    }
+
+    /// Prepare a click without changing keyboard selection or retiring the
+    /// composition. The owning TSF thread confirms the edit separately.
+    pub fn candidate_commit(&self, index: usize) -> Option<String> {
+        self.candidates
+            .get(index)
+            .map(|c| self.format_commit(c.word.clone(), true))
     }
 
     fn commit_active(&mut self, with_trailing_space: bool) -> SessionOutput {

@@ -213,6 +213,13 @@ pub fn encode_request(req: &PipeRequest) -> Result<Vec<u8>, ProtocolError> {
         PipeRequest::FocusLost { session_id } => {
             payload.extend_from_slice(&session_id.to_le_bytes());
         }
+        PipeRequest::TakeClick {
+            session_id,
+            revision,
+        } => {
+            payload.extend_from_slice(&session_id.to_le_bytes());
+            payload.extend_from_slice(&revision.to_le_bytes());
+        }
         PipeRequest::Ping { seq } => {
             payload.extend_from_slice(&seq.to_le_bytes());
         }
@@ -265,6 +272,10 @@ pub fn decode_request_parts(
         },
         msg_type::FOCUS_LOST => PipeRequest::FocusLost {
             session_id: cur.read_u32("session_id")?,
+        },
+        msg_type::TAKE_CLICK => PipeRequest::TakeClick {
+            session_id: cur.read_u32("session_id")?,
+            revision: cur.read_u64("revision")?,
         },
         msg_type::PING => PipeRequest::Ping {
             seq: cur.read_u32("seq")?,
@@ -356,6 +367,7 @@ pub fn decode_response_parts(
         | msg_type::KEY_EVENT
         | msg_type::CARET_UPDATE
         | msg_type::FOCUS_LOST
+        | msg_type::TAKE_CLICK
         | msg_type::PING => {
             return Err(ProtocolError::UnexpectedMessageType {
                 expected_kind: "response",

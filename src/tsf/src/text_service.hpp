@@ -92,6 +92,11 @@ private:
     friend struct TextServiceTest;
 #endif
     bool EnsureConnected(bool sendActivate) noexcept;
+    void CreateClickWindow() noexcept;
+    void DestroyClickWindow() noexcept;
+    static LRESULT CALLBACK ClickWindowProc(HWND, UINT, WPARAM, LPARAM) noexcept;
+    bool HasCompositionFocus(ITfContext* owner, ITfComposition* composition) const noexcept;
+    void HandleCandidateClick(std::uint64_t revision) noexcept;
     HRESULT AdviseThreadMgrEventSink() noexcept;
     void UnadviseThreadMgrEventSink() noexcept;
     HRESULT AdviseKeyEventSink() noexcept;
@@ -121,6 +126,9 @@ private:
     DWORD m_textLayoutSinkCookie = TF_INVALID_COOKIE;
 
     protocol::PipeClient m_pipeClient;
+    HWND m_clickWindow = nullptr;
+    ATOM m_clickClass = 0;
+    bool m_handlingClick = false;
     std::uint32_t m_sessionId = 0;
     std::string m_processName;
     bool m_sessionActivatedSent = false;

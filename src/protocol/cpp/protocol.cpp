@@ -288,6 +288,10 @@ bool EncodeRequest(const PipeRequest& request, std::vector<uint8_t>& outFrame) n
         } else if (const auto* focus = std::get_if<FocusLostRequest>(&request)) {
             msgType = MsgType::FocusLost;
             AppendU32Le(payload, focus->session_id);
+        } else if (const auto* click = std::get_if<TakeClickRequest>(&request)) {
+            msgType = MsgType::TakeClick;
+            AppendU32Le(payload, click->session_id);
+            AppendU64Le(payload, click->revision);
         } else if (const auto* ping = std::get_if<PingRequest>(&request)) {
             msgType = MsgType::Ping;
             AppendU32Le(payload, ping->seq);
@@ -358,6 +362,14 @@ std::optional<PipeRequest> DecodeRequest(std::span<const uint8_t> frame) noexcep
             case MsgType::FocusLost: {
                 FocusLostRequest req;
                 if (!reader.ReadU32(req.session_id) || !reader.IsFinished()) {
+                    return std::nullopt;
+                }
+                return req;
+            }
+            case MsgType::TakeClick: {
+                TakeClickRequest req;
+                if (!reader.ReadU32(req.session_id) || !reader.ReadU64(req.revision) ||
+                    !reader.IsFinished()) {
                     return std::nullopt;
                 }
                 return req;

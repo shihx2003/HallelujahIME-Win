@@ -3,12 +3,14 @@
 #include "module_state.hpp"
 
 #include <cstdio>
+#include <cwchar>
 
 namespace hallelujah::tsf {
 
 // Stack-owned TSF doubles. Run real edit sessions without a registered TIP,
 // a foreground editor, or a connection to the user's backend.
-class Document final : public ITfContext, public ITfComposition, public ITfRange {
+class Document final : public ITfContext, public ITfComposition, public ITfRange,
+                       public ITfThreadMgr, public ITfDocumentMgr {
 public:
     HRESULT requestResult = S_OK;
     HRESULT sessionResult = S_OK;
@@ -20,6 +22,7 @@ public:
     int writes = 0;
     LONG length = 0;
     LONG offset = 0;
+    std::wstring text;
     Microsoft::WRL::ComPtr<ITfEditSession> pending;
 
     STDMETHODIMP QueryInterface(REFIID, void** out) override {
@@ -46,10 +49,11 @@ public:
     STDMETHODIMP Clone(ITfRange** out) override { return GetRange(out); }
     STDMETHODIMP SetSelection(TfEditCookie, ULONG, const TF_SELECTION*) override { return selectionResult; }
     STDMETHODIMP EndComposition(TfEditCookie) override { ++ends; return endResult; }
-    STDMETHODIMP SetText(TfEditCookie, DWORD, const WCHAR*, LONG count) override {
+    STDMETHODIMP SetText(TfEditCookie, DWORD, const WCHAR* value, LONG count) override {
         if (SUCCEEDED(writeResult)) {
             ++writes;
             length = count;
+            text.assign(value, static_cast<std::size_t>(count));
         }
         return writeResult;
     }
@@ -58,6 +62,9 @@ public:
         return S_OK;
     }
     STDMETHODIMP Collapse(TfEditCookie, TfAnchor) override { return S_OK; }
+    STDMETHODIMP GetFocus(ITfDocumentMgr** out) override { *out = this; AddRef(); return S_OK; }
+    STDMETHODIMP GetTop(ITfContext** out) override { *out = this; AddRef(); return S_OK; }
+    STDMETHODIMP IsThreadFocus(BOOL* focused) override { *focused = TRUE; return S_OK; }
 
 #define UNUSED_METHOD(name, ...) STDMETHODIMP name(__VA_ARGS__) override { return E_NOTIMPL; }
     UNUSED_METHOD(InWriteSession, TfClientId, BOOL*)
@@ -92,6 +99,20 @@ public:
     UNUSED_METHOD(GetGravity, TfGravity*, TfGravity*)
     UNUSED_METHOD(SetGravity, TfEditCookie, TfGravity, TfGravity)
     UNUSED_METHOD(GetContext, ITfContext**)
+    UNUSED_METHOD(Activate, TfClientId*)
+    UNUSED_METHOD(Deactivate, void)
+    UNUSED_METHOD(CreateDocumentMgr, ITfDocumentMgr**)
+    UNUSED_METHOD(EnumDocumentMgrs, IEnumTfDocumentMgrs**)
+    UNUSED_METHOD(SetFocus, ITfDocumentMgr*)
+    UNUSED_METHOD(AssociateFocus, HWND, ITfDocumentMgr*, ITfDocumentMgr**)
+    UNUSED_METHOD(GetFunctionProvider, REFCLSID, ITfFunctionProvider**)
+    UNUSED_METHOD(EnumFunctionProviders, IEnumTfFunctionProviders**)
+    UNUSED_METHOD(GetGlobalCompartment, ITfCompartmentMgr**)
+    UNUSED_METHOD(CreateContext, TfClientId, DWORD, IUnknown*, ITfContext**, TfEditCookie*)
+    UNUSED_METHOD(Push, ITfContext*)
+    UNUSED_METHOD(Pop, DWORD)
+    UNUSED_METHOD(GetBase, ITfContext**)
+    UNUSED_METHOD(EnumContexts, IEnumTfContexts**)
 #undef UNUSED_METHOD
 };
 
@@ -100,11 +121,72 @@ public:
 } } while (false)
 
 struct TextServiceTest {
+    // Called by the Rust test server on a private, per-test pipe. Both the
+    // window notification and the pull use production code in separate processes.
+    static int ClickRoundTrip(const wchar_t* pipe) {
+        Document doc;
+        TextService service;
+        service.m_threadMgr = &doc;
+        service.m_clientId = 1;
+        service.m_sessionId = 1;
+        g_hModule = ::GetModuleHandleW(nullptr);
+        service.CreateClickWindow();
+        CHECK(service.m_clickWindow);
+        CHECK(service.m_pipeClient.Connect(pipe, 1000));
+        protocol::PipeResponse reply;
+        CHECK(service.SendRequest(protocol::SessionActivateRequest{
+            1, ::GetCurrentProcessId(), "TsfRegression.exe"}, reply, false));
+        for (const char ch : std::string("alg")) {
+            protocol::KeyEventRequest key{};
+            key.session_id = 1;
+            key.vk = static_cast<std::uint16_t>(ch - 'a' + 'A');
+            key.unicode_char = static_cast<std::uint32_t>(ch);
+            key.is_key_down = true;
+            CHECK(service.SendRequest(key, reply, false));
+        }
+        service.SetActiveComposition(&doc, &doc);
+        service.m_backendComposing = true;
+        const auto end = ::GetTickCount64() + 4000;
+        MSG msg{};
+        while (service.IsComposing() && ::GetTickCount64() < end) {
+            if (::PeekMessageW(&msg, service.m_clickWindow, 0, 0, PM_REMOVE)) {
+                ::DispatchMessageW(&msg);
+            } else {
+                ::Sleep(1);
+            }
+        }
+        CHECK(!service.IsComposing() && !service.m_backendComposing);
+        CHECK(doc.writes == 1 && doc.ends == 1 && doc.text == L"algorithm ");
+        return 0;
+    }
+
     static int Run() {
         using namespace protocol::key_modifiers;
         Document doc, other;
         TextService service;
         service.m_clientId = 1;
+        service.m_sessionId = 1;
+        g_hModule = ::GetModuleHandleW(nullptr);
+        service.CreateClickWindow();
+        CHECK(service.m_clickWindow != nullptr);
+        wchar_t name[96]{};
+        std::swprintf(name, 96, L"HallelujahIME.Click.%lu.1", ::GetCurrentProcessId());
+        CHECK(::FindWindowExW(HWND_MESSAGE, nullptr, name, nullptr) == service.m_clickWindow);
+        const std::vector<std::uint8_t> golden{
+            12,0,0,0,1,7,1,0,0,0,0x88,0x77,0x66,0x55,0x44,0x33,0x22,0x11};
+        const protocol::TakeClickRequest click{1, 0x1122334455667788ull};
+        std::vector<std::uint8_t> frame;
+        CHECK(protocol::EncodeRequest(click, frame) && frame == golden);
+        const auto decoded = protocol::DecodeRequest(frame);
+        CHECK(decoded && std::get<protocol::TakeClickRequest>(*decoded).revision == click.revision);
+        // No focused manager or matching pipe. A window message alone cannot edit.
+        service.SetActiveComposition(&doc, &doc);
+        ::SendMessageW(service.m_clickWindow, WM_APP + 71, 1, 0);
+        CHECK(doc.writes == 0 && service.IsComposing());
+        service.SetActiveComposition(nullptr);
+        service.DestroyClickWindow();
+        CHECK(!::FindWindowExW(HWND_MESSAGE, nullptr, name, nullptr));
+        g_hModule = nullptr;
         BYTE keys[256]{};
         CHECK(GetCurrentProcessBasenameUtf8() == "TsfRegression.exe");
         CHECK(!service.WantsKey(&doc, VK_BACK, 0, keys, kCtrl));
@@ -172,6 +254,9 @@ struct TextServiceTest {
 };
 } // namespace hallelujah::tsf
 
-int main() {
+int wmain(int argc, wchar_t** argv) {
+    if (argc == 3 && std::wcscmp(argv[1], L"--click-test") == 0) {
+        return hallelujah::tsf::TextServiceTest::ClickRoundTrip(argv[2]);
+    }
     return hallelujah::tsf::TextServiceTest::Run();
 }

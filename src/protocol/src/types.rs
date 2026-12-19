@@ -40,6 +40,7 @@ pub mod msg_type {
     pub const CARET_UPDATE: u8 = 0x04;
     pub const FOCUS_LOST: u8 = 0x05;
     pub const PING: u8 = 0x06;
+    pub const TAKE_CLICK: u8 = 0x07;
 
     pub const ACK: u8 = 0x81;
     pub const KEY_RESPONSE: u8 = 0x82;
@@ -224,6 +225,10 @@ pub enum PipeRequest {
     FocusLost {
         session_id: u32,
     },
+    TakeClick {
+        session_id: u32,
+        revision: u64,
+    },
     Ping {
         seq: u32,
     },
@@ -238,6 +243,7 @@ impl PipeRequest {
             Self::KeyEvent { .. } => msg_type::KEY_EVENT,
             Self::CaretUpdate { .. } => msg_type::CARET_UPDATE,
             Self::FocusLost { .. } => msg_type::FOCUS_LOST,
+            Self::TakeClick { .. } => msg_type::TAKE_CLICK,
             Self::Ping { .. } => msg_type::PING,
         }
     }
@@ -331,6 +337,8 @@ pub struct WordAnnotation {
 /// Complete immutable snapshot of candidate panel UI state produced by the engine session.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PanelSnapshot {
+    /// Assigned by the server for routing UI events. Zero is an unbound preview.
+    pub revision: u64,
     pub preedit: String,
     pub candidates: Vec<CandidateItem>,
     pub active_index: usize,

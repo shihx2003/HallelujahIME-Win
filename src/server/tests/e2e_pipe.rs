@@ -338,6 +338,19 @@ fn end_to_end_named_pipe_engine_and_ui_flow() {
     assert_eq!(client2.transact(&activate, 500).unwrap(), PipeResponse::Ack);
     type_word(&client2, 1, "al", &mut latencies_us);
     assert_eq!(dispatcher.session_count(), 2);
+    let old_revision = ui.last_snapshot().unwrap().0.revision;
+    assert_eq!(dispatcher.queue_click(old_revision, 0), Some((456, 1)));
+    let old_click = PipeRequest::TakeClick {
+        session_id: 1,
+        revision: old_revision,
+    };
+    assert!(matches!(
+        client.transact(&old_click, 500).unwrap(),
+        PipeResponse::KeyResponse {
+            action: KeyAction::PassThrough,
+            ..
+        }
+    ));
     let hides = ui.hide_count();
     let old_caret = ui.last_caret();
     client
@@ -367,6 +380,52 @@ fn end_to_end_named_pipe_engine_and_ui_flow() {
     let response = type_word(&client2, 1, "g", &mut latencies_us);
     assert!(matches!(response, PipeResponse::KeyResponse { text, .. } if text == "alg"));
     assert_eq!(ui.hide_count(), hides);
+
+    // Old UI events are invalidated by the new prefix, even on the same pipe.
+    assert_eq!(dispatcher.queue_click(old_revision, 0), None);
+    assert!(matches!(
+        client2.transact(&old_click, 500).unwrap(),
+        PipeResponse::KeyResponse {
+            action: KeyAction::PassThrough,
+            ..
+        }
+    ));
+    let panel = ui.last_snapshot().unwrap().0;
+    let revision = panel.revision;
+    let index = panel
+        .candidates
+        .iter()
+        .position(|c| c.word == "algorithm")
+        .unwrap();
+    dispatcher.hover_candidate(revision, Some(index));
+    let hovered = ui.last_snapshot().unwrap().0;
+    assert_eq!(hovered.active_index, panel.active_index);
+    assert_eq!(
+        hovered.active_annotation,
+        dispatcher.engine().annotation("algorithm")
+    );
+    dispatcher.hover_candidate(revision, None);
+    assert_eq!(ui.last_snapshot().unwrap().0, panel);
+    assert_eq!(dispatcher.queue_click(revision, usize::MAX), None);
+    assert_eq!(dispatcher.queue_click(revision, index), Some((456, 1)));
+    let click = PipeRequest::TakeClick {
+        session_id: 1,
+        revision,
+    };
+    assert!(matches!(client2.transact(&click, 500).unwrap(),
+        PipeResponse::KeyResponse { action: KeyAction::Commit, text, .. } if text == "algorithm "));
+    assert!(matches!(
+        client2.transact(&click, 500).unwrap(),
+        PipeResponse::KeyResponse {
+            action: KeyAction::PassThrough,
+            ..
+        }
+    ));
+    client2
+        .transact(&PipeRequest::FocusLost { session_id: 1 }, 500)
+        .unwrap();
+    assert_eq!(dispatcher.queue_click(revision, index), None);
+    assert_eq!(ui.hide_count(), hides + 1);
 
     // Clean shutdown.
     drop(client2);

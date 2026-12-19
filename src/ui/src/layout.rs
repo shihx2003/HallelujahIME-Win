@@ -439,6 +439,7 @@ mod tests {
     #[test]
     fn single_row_collapsed_layout() {
         let snapshot = PanelSnapshot {
+            revision: 0,
             preedit: "alg".to_string(),
             candidates: make_candidates(10),
             active_index: 1,
@@ -475,6 +476,7 @@ mod tests {
     fn expanded_grid_caps_at_five_rows_and_scrolls() {
         // 45 candidates, 7 cols => 7 rows total; expanded shows 5 rows starting at offset 2.
         let snapshot = PanelSnapshot {
+            revision: 0,
             preedit: "a".to_string(),
             candidates: make_candidates(45),
             active_index: 36, // row 5, col 1
@@ -515,6 +517,7 @@ mod tests {
     #[test]
     fn footer_collapses_when_annotation_absent_or_hidden() {
         let snapshot = PanelSnapshot {
+            revision: 0,
             preedit: "alg".to_string(),
             candidates: make_candidates(5),
             active_index: 0,
@@ -573,6 +576,7 @@ mod tests {
     #[test]
     fn hit_test_returns_expected_candidate_indices() {
         let snapshot = PanelSnapshot {
+            revision: 0,
             preedit: "alg".to_string(),
             candidates: make_candidates(10),
             active_index: 0,

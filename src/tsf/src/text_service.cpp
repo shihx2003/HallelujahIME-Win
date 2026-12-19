@@ -36,6 +36,7 @@ TextService::TextService() noexcept {
 }
 
 TextService::~TextService() noexcept {
+    DestroyClickWindow();
     m_pipeClient.Disconnect();
     DllRelease();
 }
@@ -140,6 +141,7 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD /
             UpdateTextLayoutSinkForDocMgr(focusedDocMgr.Get());
         }
 
+        CreateClickWindow();
         // Best-effort lazy connect; never fail activation if backend is offline.
         (void)EnsureConnected(true);
         return S_OK;
@@ -150,6 +152,7 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD /
 }
 
 STDMETHODIMP TextService::Deactivate() noexcept {
+    DestroyClickWindow();
     try {
         TsfLogger::Log("Deactivate session=%u composing=%d", m_sessionId, m_isComposing ? 1 : 0);
         FinishComposition();

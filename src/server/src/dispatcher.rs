@@ -53,7 +53,6 @@ impl<T: UiSink + ?Sized> UiSink for Arc<T> {
 
 struct SessionEntry {
     session: InputSession,
-    #[allow(dead_code)]
     pid: u32,
     #[allow(dead_code)]
     process_name: String,
@@ -84,6 +83,8 @@ struct SessionKey {
 struct ServerState {
     sessions: HashMap<SessionKey, SessionEntry>,
     panel_visible_session: Option<SessionKey>,
+    revision: u64,
+    pending_click: Option<(usize, Instant)>,
     show_annotations: bool,
 }
 
@@ -91,8 +92,9 @@ impl ServerState {
     fn new(initial_show_annotations: bool) -> Self {
         Self {
             sessions: HashMap::new(),
-
             panel_visible_session: None,
+            revision: 0,
+            pending_click: None,
             show_annotations: initial_show_annotations,
         }
     }
@@ -189,7 +191,15 @@ impl<U: UiSink> ServerDispatcher<U> {
         }
     }
 
-    fn apply_ui_cmd(&self, cmd: UiCommand, session_id: Option<SessionKey>) {
+    fn apply_ui_cmd(&self, mut cmd: UiCommand, session_id: Option<SessionKey>) {
+        if let UiCommand::UpdatePanel { snapshot, .. } = &mut cmd {
+            let mut state = lock(&self.state);
+            state.revision = state.revision.wrapping_add(1).max(1);
+            state.pending_click = None;
+            snapshot.revision = state.revision;
+        } else if matches!(cmd, UiCommand::HidePanel) {
+            lock(&self.state).pending_click = None;
+        }
         if let Some(logger) = &self.logger {
             match &cmd {
                 UiCommand::None => {}
@@ -216,6 +226,73 @@ impl<U: UiSink> ServerDispatcher<U> {
             }
         }
         cmd.apply(&self.ui);
+    }
+
+    /// Preview only the footer. Keep the keyboard selection and panel revision intact.
+    pub fn hover_candidate(&self, revision: u64, index: Option<usize>) {
+        let _order = lock(&self.dispatch_order);
+        let (mut snapshot, caret) = {
+            let state = lock(&self.state);
+            if !state.show_annotations || revision != state.revision {
+                return;
+            }
+            let Some(key) = state.panel_visible_session else {
+                return;
+            };
+            let Some(entry) = state.sessions.get(&key) else {
+                return;
+            };
+            (entry.session.snapshot(), entry.last_caret)
+        };
+        if let Some(index) = index {
+            let Some(item) = snapshot.candidates.get(index) else {
+                return;
+            };
+            snapshot.active_annotation = self.engine.annotation(&item.word);
+        }
+        snapshot.revision = revision;
+        self.ui.update_panel(snapshot, caret);
+    }
+
+    /// Arm a one-shot pull on the owning pipe. The window notification itself
+    /// contains no candidate, pointer, or text and grants no right to edit.
+    pub fn queue_click(&self, revision: u64, index: usize) -> Option<(u32, u32)> {
+        let _order = lock(&self.dispatch_order);
+        let mut state = lock(&self.state);
+        let owner = state.panel_visible_session?;
+        if revision != state.revision {
+            return None;
+        }
+        let entry = state.sessions.get(&owner)?;
+        entry.session.candidate_commit(index)?;
+        let pid = entry.pid;
+        state.pending_click = Some((index, Instant::now()));
+        Some((pid, owner.id))
+    }
+
+    fn take_click(&self, owner: SessionKey, revision: u64) -> PipeResponse {
+        let _order = lock(&self.dispatch_order);
+        let mut state = lock(&self.state);
+        let commit = (|| {
+            if state.panel_visible_session != Some(owner) || revision != state.revision {
+                return None;
+            }
+            let (index, when) = state.pending_click.take()?;
+            if when.elapsed() > std::time::Duration::from_secs(1) {
+                return None;
+            }
+            state.sessions.get(&owner)?.session.candidate_commit(index)
+        })();
+        PipeResponse::KeyResponse {
+            action: if commit.is_some() {
+                KeyAction::Commit
+            } else {
+                KeyAction::PassThrough
+            },
+            text: commit.unwrap_or_default(),
+            cursor_pos: 0,
+            show_candidates: false,
+        }
     }
 
     /// Registers a callback invoked when a keystroke toggles annotation visibility.
@@ -392,6 +469,13 @@ impl<U: UiSink> ServerDispatcher<U> {
                 self.handle_session_deactivate(key(session_id))
             }
             PipeRequest::FocusLost { session_id } => self.handle_focus_lost(key(session_id)),
+            PipeRequest::TakeClick {
+                session_id,
+                revision,
+            } => (
+                self.take_click(key(session_id), revision),
+                RequestLogMeta::NONE,
+            ),
             PipeRequest::CaretUpdate {
                 session_id,
                 left,
@@ -670,6 +754,7 @@ fn format_request(request: &PipeRequest) -> String {
             format!("SessionDeactivate(sid={session_id})")
         }
         PipeRequest::FocusLost { session_id } => format!("FocusLost(sid={session_id})"),
+        PipeRequest::TakeClick { session_id, revision } => format!("TakeClick(sid={session_id}, rev={revision})"),
         PipeRequest::CaretUpdate {
             session_id,
             left,
@@ -788,6 +873,38 @@ mod tests {
             unicode_char: u32::from(ch),
             modifiers: KeyModifiers::NONE,
             is_key_down: true,
+        }
+    }
+
+    #[test]
+    fn stale_click_cannot_commit_after_expiry_or_focus_loss() {
+        let dispatcher = ServerDispatcher::new(fixture_engine(), NoopUiSink, None, true);
+        for _ in 0..500 {
+            dispatcher.handle_request(key(1, 65, 'a'));
+            let revision = lock(&dispatcher.state).revision;
+            let take = PipeRequest::TakeClick {
+                session_id: 1,
+                revision,
+            };
+            assert!(dispatcher.queue_click(revision, 0).is_some());
+            lock(&dispatcher.state).pending_click.as_mut().unwrap().1 -=
+                std::time::Duration::from_secs(2);
+            assert!(matches!(
+                dispatcher.handle_request(take.clone()),
+                PipeResponse::KeyResponse {
+                    action: KeyAction::PassThrough,
+                    ..
+                }
+            ));
+            assert!(dispatcher.queue_click(revision, 0).is_some());
+            dispatcher.handle_request(PipeRequest::FocusLost { session_id: 1 });
+            assert!(matches!(
+                dispatcher.handle_request(take),
+                PipeResponse::KeyResponse {
+                    action: KeyAction::PassThrough,
+                    ..
+                }
+            ));
         }
     }
 

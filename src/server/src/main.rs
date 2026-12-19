@@ -66,6 +66,44 @@ fn ensure_console_attached() {}
 /// Bridges `hallelujah_ui::UiHandle` into the server dispatcher's [`UiSink`] trait.
 struct UiHandleSink(UiHandle);
 
+// The message-only window belongs to the TSF apartment. Send a wakeup only.
+// The exact connection must retrieve the one-shot result over its own pipe.
+#[cfg(windows)]
+fn notify_candidate_click(pid: u32, session: u32, revision: u64) -> bool {
+    use std::ffi::c_void;
+    use std::ptr::{null, null_mut};
+    type Hwnd = *mut c_void;
+    #[link(name = "user32")]
+    extern "system" {
+        fn FindWindowExW(parent: Hwnd, after: Hwnd, class: *const u16, name: *const u16) -> Hwnd;
+        fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32;
+        fn PostMessageW(hwnd: Hwnd, message: u32, wp: usize, lp: isize) -> i32;
+    }
+    let class: Vec<u16> = format!("HallelujahIME.Click.{pid}.{session}\0")
+        .encode_utf16()
+        .collect();
+    // SAFETY: HWND_MESSAGE is the Win32 pseudo-handle -3. No data pointer
+    // leaves this function. Both words are 32-bit even for a WOW64 target.
+    unsafe {
+        let window = FindWindowExW(-3isize as Hwnd, null_mut(), class.as_ptr(), null());
+        let mut actual = 0;
+        !window.is_null()
+            && GetWindowThreadProcessId(window, &mut actual) != 0
+            && actual == pid
+            && PostMessageW(
+                window,
+                0x8000 + 71,
+                revision as u32 as usize,
+                (revision >> 32) as isize,
+            ) != 0
+    }
+}
+
+#[cfg(not(windows))]
+fn notify_candidate_click(_: u32, _: u32, _: u64) -> bool {
+    false
+}
+
 impl UiSink for UiHandleSink {
     fn update_panel(&self, snapshot: PanelSnapshot, caret: Option<CaretRect>) {
         self.0.update_panel(snapshot, caret);
@@ -445,8 +483,18 @@ fn main() -> ExitCode {
                 shutdown.store(true, Ordering::Release);
                 break;
             }
-            Ok(UiEvent::CandidateClicked { index: _ })
-            | Ok(UiEvent::CandidateHovered { index: _ }) => {}
+            Ok(UiEvent::CandidateClicked { revision, index }) => {
+                if let Some((pid, session)) = dispatcher.queue_click(revision, index) {
+                    if !notify_candidate_click(pid, session, revision) {
+                        if let Some(log) = &logger {
+                            log.log("ui", "click notification unavailable");
+                        }
+                    }
+                }
+            }
+            Ok(UiEvent::CandidateHovered { revision, index }) => {
+                dispatcher.hover_candidate(revision, index);
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 if let Some(log) = &logger {
@@ -476,4 +524,65 @@ fn main() -> ExitCode {
     }
 
     ExitCode::SUCCESS
+}
+
+#[cfg(all(windows, test))]
+mod click_tests {
+    use super::*;
+    use std::path::Path;
+    use std::sync::mpsc;
+
+    struct PanelSender(mpsc::Sender<PanelSnapshot>);
+    impl UiSink for PanelSender {
+        fn update_panel(&self, snapshot: PanelSnapshot, _: Option<CaretRect>) {
+            let _ = self.0.send(snapshot);
+        }
+        fn update_caret(&self, _: CaretRect) {}
+        fn hide_panel(&self) {}
+    }
+
+    #[test]
+    #[ignore = "build.ps1 All builds the two native test hosts first"]
+    fn native_click_round_trip() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let config = EngineConfig::from_assets_dir(root.join("assets"));
+        let engine = Arc::new(Engine::open_blocking(&config).unwrap());
+        for arch in ["x64", "x86"] {
+            let (tx, rx) = mpsc::channel();
+            let dispatcher = Arc::new(ServerDispatcher::new(
+                Arc::clone(&engine),
+                PanelSender(tx),
+                None,
+                true,
+            ));
+            let name = format!(r"\\.\pipe\Hallelujah-click-{}-{arch}", std::process::id());
+            let server =
+                PipeServerLoop::new(&name, dispatcher.clone(), Arc::new(AtomicBool::new(false)))
+                    .spawn()
+                    .unwrap();
+            let mut host = Command::new(root.join(format!("build/tsf-{arch}/TsfRegression.exe")))
+                .args(["--click-test", &name])
+                .spawn()
+                .unwrap();
+            let panel = loop {
+                let panel = rx
+                    .recv_timeout(Duration::from_secs(3))
+                    .expect("native prefix");
+                if panel.preedit == "alg" {
+                    break panel;
+                }
+            };
+            let index = panel
+                .candidates
+                .iter()
+                .position(|c| c.word == "algorithm")
+                .unwrap();
+            let (pid, session) = dispatcher.queue_click(panel.revision, index).unwrap();
+            assert_eq!(pid, host.id());
+            assert!(notify_candidate_click(pid, session, panel.revision));
+            assert!(host.wait().unwrap().success(), "{arch} native click");
+            server.stop();
+            assert_eq!(dispatcher.session_count(), 0);
+        }
+    }
 }

@@ -28,6 +28,7 @@ enum class MsgType : uint8_t {
     CaretUpdate = 0x04,
     FocusLost = 0x05,
     Ping = 0x06,
+    TakeClick = 0x07,
 
     Ack = 0x81,
     KeyResponse = 0x82,
@@ -99,13 +100,19 @@ struct PingRequest {
     uint32_t seq = 0;
 };
 
+struct TakeClickRequest {
+    uint32_t session_id = 0;
+    uint64_t revision = 0;
+};
+
 using PipeRequest = std::variant<
     SessionActivateRequest,
     SessionDeactivateRequest,
     KeyEventRequest,
     CaretUpdateRequest,
     FocusLostRequest,
-    PingRequest>;
+    PingRequest,
+    TakeClickRequest>;
 
 // Response payloads (Server -> TSF)
 struct AckResponse {};

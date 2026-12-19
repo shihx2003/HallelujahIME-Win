@@ -306,7 +306,8 @@ bool PipeClient::Transact(
         const auto* ping = std::get_if<PingRequest>(&request);
         const auto* pong = std::get_if<PongResponse>(&*decoded);
         const bool expected = ping ? (pong && pong->seq == ping->seq)
-            : std::holds_alternative<KeyEventRequest>(request)
+            : (std::holds_alternative<KeyEventRequest>(request) ||
+               std::holds_alternative<TakeClickRequest>(request))
                 ? std::holds_alternative<KeyResponse>(*decoded)
                 : std::holds_alternative<AckResponse>(*decoded);
         if (!expected) {

@@ -94,6 +94,15 @@ mod tests {
 
     #[test]
     fn golden_vectors_match_wire_spec() {
+        let click = PipeRequest::TakeClick {
+            session_id: 1,
+            revision: 0x1122334455667788,
+        };
+        let bytes = [
+            12, 0, 0, 0, 1, 7, 1, 0, 0, 0, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
+        ];
+        assert_eq!(encode_request(&click).unwrap(), bytes);
+        assert_eq!(decode_request(&bytes).unwrap(), click);
         let act = PipeRequest::SessionActivate {
             session_id: 2,
             pid: 0x1234,

@@ -142,6 +142,9 @@ impl AppState {
                 self.hide_popup();
                 return;
             }
+            if self.snapshot.as_ref().map(|s| s.revision) != Some(snapshot.revision) {
+                self.hovered_index = None;
+            }
             self.snapshot = Some(snapshot);
             self.apply_layout_and_show();
             return;
@@ -333,8 +336,11 @@ impl AppState {
         let hit = self.hit_test_lparam(lparam);
         if hit != self.hovered_index {
             self.hovered_index = hit;
-            if let Some(index) = hit {
-                self.emit(UiEvent::CandidateHovered { index });
+            if let Some(panel) = &self.snapshot {
+                self.emit(UiEvent::CandidateHovered {
+                    revision: panel.revision,
+                    index: hit,
+                });
             }
             // SAFETY: Repaints hover pill highlight.
             unsafe {
@@ -346,6 +352,12 @@ impl AppState {
     fn on_mouse_leave(&mut self) {
         self.tracking_mouse_leave = false;
         if self.hovered_index.take().is_some() {
+            if let Some(panel) = &self.snapshot {
+                self.emit(UiEvent::CandidateHovered {
+                    revision: panel.revision,
+                    index: None,
+                });
+            }
             // SAFETY: Clears hover pill highlight.
             unsafe {
                 let _ = InvalidateRect(self.hwnd, None, false);
@@ -354,8 +366,11 @@ impl AppState {
     }
 
     fn on_left_button_down(&self, lparam: LPARAM) {
-        if let Some(index) = self.hit_test_lparam(lparam) {
-            self.emit(UiEvent::CandidateClicked { index });
+        if let (Some(panel), Some(index)) = (&self.snapshot, self.hit_test_lparam(lparam)) {
+            self.emit(UiEvent::CandidateClicked {
+                revision: panel.revision,
+                index,
+            });
         }
     }
 

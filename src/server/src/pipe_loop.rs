@@ -241,6 +241,7 @@ fn request_session_id(request: &PipeRequest) -> Option<u32> {
         PipeRequest::SessionActivate { session_id, .. }
         | PipeRequest::SessionDeactivate { session_id }
         | PipeRequest::FocusLost { session_id }
+        | PipeRequest::TakeClick { session_id, .. }
         | PipeRequest::CaretUpdate { session_id, .. }
         | PipeRequest::KeyEvent { session_id, .. } => Some(*session_id),
     }

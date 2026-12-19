@@ -62,8 +62,8 @@ impl Theme {
 /// Events emitted by the UI thread back to the backend server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiEvent {
-    CandidateClicked { index: usize },
-    CandidateHovered { index: usize },
+    CandidateClicked { revision: u64, index: usize },
+    CandidateHovered { revision: u64, index: Option<usize> },
     TrayToggleAnnotations,
     TrayReloadSubstitutions,
     TrayOpenDataDir,

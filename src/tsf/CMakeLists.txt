@@ -14,6 +14,7 @@ else()
 endif()
 
 add_library(HallelujahTsf SHARED
+    src/candidate_click.cpp
     src/class_factory.cpp
     src/dllmain.cpp
     src/edit_session.cpp
@@ -66,6 +67,7 @@ target_link_libraries(HallelujahTsf PRIVATE
 # Exercise the same edit and key paths without loading/registering the DLL.
 add_executable(TsfRegression EXCLUDE_FROM_ALL
     ../../tests/tsf_regression.cpp
+    src/candidate_click.cpp
     src/edit_session.cpp
     src/key_event_sink.cpp
     src/text_service.cpp

@@ -209,6 +209,10 @@ function Invoke-Test {
         if ($LASTEXITCODE -ne 0) {
             throw "cargo test failed with exit code $LASTEXITCODE"
         }
+        if ($Task -eq "All") {
+            & $cargo test --offline -p hallelujah-server --bin HallelujahIME -- --ignored --exact click_tests::native_click_round_trip
+            if ($LASTEXITCODE -ne 0) { throw "Native candidate click test failed" }
+        }
     }
     finally {
         Pop-Location
