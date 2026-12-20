@@ -8,12 +8,14 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 
-use hallelujah_protocol::{CaretRect, PanelSnapshot};
+use hallelujah_protocol::{CaretRect, PanelSnapshot, SessionConfig};
 
 pub mod layout;
 
 #[cfg(windows)]
 mod renderer;
+#[cfg(windows)]
+mod settings;
 #[cfg(windows)]
 mod tray;
 #[cfg(windows)]
@@ -64,6 +66,8 @@ impl Theme {
 pub enum UiEvent {
     CandidateClicked { revision: u64, index: usize },
     CandidateHovered { revision: u64, index: Option<usize> },
+    TraySettings,
+    SaveSettings(SessionConfig),
     TrayToggleAnnotations,
     TrayReloadSubstitutions,
     TrayOpenDataDir,
@@ -121,6 +125,8 @@ pub(crate) enum UiCommand {
     UpdateCaret(CaretRect),
     HidePanel,
     SetShowAnnotationsChecked(bool),
+    ShowSettings(SessionConfig),
+    SettingsError,
     SetTheme(Theme),
     Quit,
 }
@@ -189,6 +195,13 @@ impl UiHandle {
     pub fn set_show_annotations_checked(&self, checked: bool) {
         self.queue
             .push(UiCommand::SetShowAnnotationsChecked(checked));
+    }
+
+    pub fn show_settings(&self, config: SessionConfig) {
+        self.queue.push(UiCommand::ShowSettings(config));
+    }
+    pub fn settings_error(&self) {
+        self.queue.push(UiCommand::SettingsError);
     }
 
     pub fn set_theme(&self, theme: Theme) {

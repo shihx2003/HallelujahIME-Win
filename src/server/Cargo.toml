@@ -18,5 +18,8 @@ hallelujah-protocol = { path = "../protocol" }
 hallelujah-engine = { path = "../engine" }
 hallelujah-ui = { path = "../ui" }
 
+[build-dependencies]
+cc = "1"
+
 [dev-dependencies]
 rusqlite = { version = "0.32", features = ["bundled"] }

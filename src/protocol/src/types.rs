@@ -334,9 +334,38 @@ pub struct WordAnnotation {
     pub translations: Vec<String>,
 }
 
+/// Desktop preferences shared inside the Rust process. Never serialized over TSF IPC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionConfig {
+    pub vertical: bool,
+    pub highlight_completion: bool,
+    pub commit_word_with_space: bool,
+    pub show_annotation: bool,
+    pub grid_columns: usize,
+}
+
+impl Default for SessionConfig {
+    fn default() -> Self {
+        Self {
+            vertical: false,
+            highlight_completion: true,
+            commit_word_with_space: true,
+            show_annotation: true,
+            grid_columns: 7,
+        }
+    }
+}
+
+pub const LIST_PAGE_SIZE: usize = 8;
+
 /// Complete immutable snapshot of candidate panel UI state produced by the engine session.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PanelSnapshot {
+    pub vertical: bool,
+    /// Empty when completion emphasis is disabled. Preedit can be a different word.
+    pub typed_prefix: String,
+    /// Relative to the start of the current list page.
+    pub page_annotations: Vec<Option<WordAnnotation>>,
     /// Assigned by the server for routing UI events. Zero is an unbound preview.
     pub revision: u64,
     pub preedit: String,

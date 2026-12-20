@@ -1,0 +1,34 @@
+#include <winver.h>
+#define AS_TEXT_(v) #v
+#define AS_TEXT(v) AS_TEXT_(v)
+#define VERSION AS_TEXT(MAJOR_VER) "." AS_TEXT(MINOR_VER) "." AS_TEXT(PATCH_VER)
+
+1 VERSIONINFO
+ FILEVERSION MAJOR_VER,MINOR_VER,PATCH_VER,0
+ PRODUCTVERSION MAJOR_VER,MINOR_VER,PATCH_VER,0
+ FILEOS VOS_NT_WINDOWS32
+#ifdef IME_SERVER
+ FILETYPE VFT_APP
+#else
+ FILETYPE VFT_DLL
+#endif
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "ProductName", "HallelujahIME-Win"
+            VALUE "ProductVersion", VERSION
+            VALUE "FileVersion", VERSION
+#ifdef IME_SERVER
+            VALUE "FileDescription", "HallelujahIME-Win"
+#else
+            VALUE "FileDescription", "HallelujahIME-Win TSF"
+#endif
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

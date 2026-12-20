@@ -48,6 +48,8 @@ struct AppState {
     taskbar_created_msg: u32,
     dpi: u32,
     show_annotations: bool,
+    open_settings: Option<hallelujah_protocol::SessionConfig>,
+    settings_error: bool,
     visible: bool,
     hovered_index: Option<usize>,
     tracking_mouse_leave: bool,
@@ -103,6 +105,8 @@ impl AppState {
                     }
                     layout_dirty = true;
                 }
+                UiCommand::ShowSettings(config) => self.open_settings = Some(config),
+                UiCommand::SettingsError => self.settings_error = true,
                 UiCommand::SetTheme(theme) => {
                     self.renderer.set_theme(theme);
                     theme_changed = true;
@@ -532,6 +536,8 @@ fn run_ui_loop(
             taskbar_created_msg,
             dpi,
             show_annotations: config.initial_show_annotations,
+            open_settings: None,
+            settings_error: false,
             visible: false,
             hovered_index: None,
             tracking_mouse_leave: false,
@@ -547,12 +553,38 @@ fn run_ui_loop(
         // Drain any commands that raced in right as initialization completed.
         (*state_ptr).handle_commands();
 
+        let mut dialog: Option<crate::settings::SettingsDialog> = None;
+        let mut checked = config.initial_show_annotations;
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+            if !dialog.as_ref().is_some_and(|d| d.handle_message(&msg)) {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            // Create focusable windows outside the popup's window procedure.
+            if let Some(preferences) = (*state_ptr).open_settings.take() {
+                if dialog.is_none() {
+                    dialog =
+                        crate::settings::SettingsDialog::new((*state_ptr).event_tx.clone()).ok();
+                }
+                if let Some(d) = &dialog {
+                    d.show(preferences);
+                } else {
+                    crate::settings::report_error(false);
+                }
+            }
+            if checked != (*state_ptr).show_annotations {
+                checked = (*state_ptr).show_annotations;
+                if let Some(d) = &dialog {
+                    d.set_annotations(checked);
+                }
+            }
+            if std::mem::take(&mut (*state_ptr).settings_error) {
+                crate::settings::report_error(true);
+            }
         }
 
+        drop(dialog);
         // Deterministic cleanup: clear HWND before dropping state, tray, renderer, and window.
         queue.clear_hwnd();
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);

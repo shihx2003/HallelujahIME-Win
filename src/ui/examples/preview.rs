@@ -59,7 +59,7 @@ fn build_snapshot(
             translations: gloss.iter().map(|s| (*s).to_string()).collect(),
         });
     PanelSnapshot {
-        revision: 0,
+        typed_prefix: "alg".into(),
         preedit: "alg".to_string(),
         candidates,
         active_index,
@@ -67,6 +67,7 @@ fn build_snapshot(
         grid_expanded: expanded,
         visible_row_offset: 0,
         active_annotation,
+        ..Default::default()
     }
 }
 
@@ -139,6 +140,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     println!("Hovered candidate #{}: {}", index + 1, word);
                 }
             }
+            Ok(UiEvent::TraySettings | UiEvent::SaveSettings(_)) => {}
             Ok(UiEvent::TrayToggleAnnotations) => {
                 show_annotations = !show_annotations;
                 handle.set_show_annotations_checked(show_annotations);

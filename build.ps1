@@ -200,6 +200,38 @@ function Invoke-BuildTsf {
     Invoke-BuildTsfArch -Arch "x86"
 }
 
+function Publish-Release {
+    $manifest = Get-Content -LiteralPath (Join-Path $RepoRoot "Cargo.toml") -Raw
+    if ($manifest -notmatch '(?m)^version = "(\d+\.\d+\.\d+)"') { throw "Missing workspace version" }
+    $version = $Matches[1]
+    $binaries = @("HallelujahIME.exe", "HallelujahTsf64.dll", "HallelujahTsf32.dll")
+    foreach ($name in $binaries) {
+        $info = (Get-Item -LiteralPath (Join-Path $DistDir $name)).VersionInfo
+        if ($info.ProductVersion -ne $version -or $info.FileVersion -ne $version) {
+            throw "$name version mismatch: $($info.ProductVersion) / $($info.FileVersion), expected $version"
+        }
+    }
+    $label = "HallelujahIME-Win-v$version"
+    Set-Content -LiteralPath (Join-Path $DistDir "VERSION.txt") -Value $label -Encoding ASCII
+    # Explicit allowlist. Never archive a developer's data, logs or loaded DLL backups.
+    $entries = @("README.md", "LICENSE", "scripts/register_dev.ps1", "scripts/unregister_dev.ps1",
+        "dist/VERSION.txt", "dist/assets/phonex_encoded_words.json",
+        "dist/assets/words_with_frequency_and_translation_and_ipa.sqlite3")
+    foreach ($name in $binaries) { $entries += "dist/$name" }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = Join-Path $DistDir "$label.zip"
+    $temp = Join-Path $DistDir "$label.$([guid]::NewGuid().ToString('N')).tmp"
+    $archive = [IO.Compression.ZipFile]::Open($temp, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        foreach ($entry in $entries) {
+            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                $archive, (Join-Path $RepoRoot $entry), "$label/$entry")
+        }
+    } finally { $archive.Dispose() }
+    Move-Item -LiteralPath $temp -Destination $zip -Force
+    Write-Host "[OK] Packaged $zip"
+}
+
 function Invoke-Test {
     Write-Host "==> Running Rust workspace tests..."
     $cargo = Find-Cargo
@@ -241,6 +273,7 @@ switch ($Task) {
         Invoke-BuildRust
         Invoke-BuildTsf
         Invoke-Test
+        if ($Configuration -eq "Release") { Publish-Release }
     }
 }
 

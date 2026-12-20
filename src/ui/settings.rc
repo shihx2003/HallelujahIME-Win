@@ -1,0 +1,25 @@
+#pragma code_page(65001)
+#include <windows.h>
+#define IME_SERVER
+#include "version.rc"
+
+LANGUAGE LANG_NEUTRAL, SUBLANG_NEUTRAL
+101 DIALOGEX 0, 0, 278, 216
+STYLE DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "HallelujahIME  ·  输入法设置"
+FONT 10, "Microsoft YaHei UI", 400, 0, 134
+BEGIN
+    GROUPBOX "候选窗口", -1, 12, 8, 254, 78
+    AUTORADIOBUTTON "竖排列表", 1011, 24, 23, 82, 13, WS_GROUP | WS_TABSTOP
+    LTEXT "每页 8 词，逐行显示释义", -1, 108, 24, 150, 12
+    AUTORADIOBUTTON "横排网格", 1012, 24, 42, 82, 13
+    LTEXT "每行 7 词，按 ↓ 展开更多", -1, 108, 43, 150, 12
+    LTEXT "竖排用 ↑ ↓ 选词，← → 翻页。两种布局均可用数字选词。", -1, 24, 64, 236, 16
+    GROUPBOX "显示与输入", -1, 12, 94, 254, 80, WS_GROUP
+    AUTOCHECKBOX "显示音标与中文释义", 1013, 24, 109, 220, 14, WS_TABSTOP
+    AUTOCHECKBOX "加粗尚未输入的字母", 1014, 24, 129, 220, 14, WS_TABSTOP
+    AUTOCHECKBOX "空格、数字或鼠标选词后自动添加空格", 1015, 24, 149, 232, 14, WS_TABSTOP
+    LTEXT "", 1016, 14, 191, 120, 14
+    DEFPUSHBUTTON "保存", IDOK, 146, 185, 56, 21
+    PUSHBUTTON "取消", IDCANCEL, 210, 185, 56, 21
+END

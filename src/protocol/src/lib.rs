@@ -14,9 +14,9 @@ pub use pipe::{build_appcontainer_sddl, NamedPipeClient, NamedPipeServer};
 pub use pipe::{current_session_id, pipe_name_for_session};
 pub use types::{
     msg_type, session_pipe_path, CandidateItem, CandidateSource, CaretRect, KeyAction,
-    KeyModifiers, PanelSnapshot, PipeRequest, PipeResponse, ProtocolError, WordAnnotation,
-    FRAME_HEADER_LEN, IPC_DEFAULT_TIMEOUT_MS, IPC_PIPE_PREFIX, MAX_FRAME_PAYLOAD, MAX_STRING_LEN,
-    PROTOCOL_VERSION,
+    KeyModifiers, PanelSnapshot, PipeRequest, PipeResponse, ProtocolError, SessionConfig,
+    WordAnnotation, FRAME_HEADER_LEN, IPC_DEFAULT_TIMEOUT_MS, IPC_PIPE_PREFIX, LIST_PAGE_SIZE,
+    MAX_FRAME_PAYLOAD, MAX_STRING_LEN, PROTOCOL_VERSION,
 };
 
 #[cfg(test)]

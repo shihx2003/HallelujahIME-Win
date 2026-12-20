@@ -21,6 +21,7 @@ const TRAY_ICON_ID: u32 = 1;
 const IDM_TOGGLE_ANNOTATIONS: usize = 1001;
 const IDM_RELOAD_SUBSTITUTIONS: usize = 1002;
 const IDM_OPEN_DATA_DIR: usize = 1003;
+const IDM_SETTINGS: usize = 1005;
 const IDM_EXIT: usize = 1004;
 
 /// Owns the system tray icon handle and unregisters it via `NIM_DELETE` on drop.
@@ -94,21 +95,23 @@ impl TrayIcon {
                 MF_UNCHECKED
             };
 
+            let _ = AppendMenuW(menu, MF_STRING, IDM_SETTINGS, w!("输入法设置…"));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
             let _ = AppendMenuW(
                 menu,
                 MF_STRING | check_flag,
                 IDM_TOGGLE_ANNOTATIONS,
-                w!("Show IPA && Translations"),
+                w!("显示音标与中文释义"),
             );
             let _ = AppendMenuW(
                 menu,
                 MF_STRING,
                 IDM_RELOAD_SUBSTITUTIONS,
-                w!("Reload Substitutions"),
+                w!("重新加载缩写词库"),
             );
-            let _ = AppendMenuW(menu, MF_STRING, IDM_OPEN_DATA_DIR, w!("Open Data Folder"));
+            let _ = AppendMenuW(menu, MF_STRING, IDM_OPEN_DATA_DIR, w!("打开数据文件夹"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-            let _ = AppendMenuW(menu, MF_STRING, IDM_EXIT, w!("Exit HallelujahIME-Win"));
+            let _ = AppendMenuW(menu, MF_STRING, IDM_EXIT, w!("退出 HallelujahIME"));
 
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
@@ -129,6 +132,7 @@ impl TrayIcon {
                 IDM_TOGGLE_ANNOTATIONS => Some(UiEvent::TrayToggleAnnotations),
                 IDM_RELOAD_SUBSTITUTIONS => Some(UiEvent::TrayReloadSubstitutions),
                 IDM_OPEN_DATA_DIR => Some(UiEvent::TrayOpenDataDir),
+                IDM_SETTINGS => Some(UiEvent::TraySettings),
                 IDM_EXIT => Some(UiEvent::TrayExit),
                 _ => None,
             }

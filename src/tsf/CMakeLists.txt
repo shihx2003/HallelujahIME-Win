@@ -3,7 +3,16 @@ cmake_minimum_required(VERSION 3.24)
 # Must be set before project() for MSVC static CRT (/MT).
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
-project(HallelujahTsf LANGUAGES CXX)
+project(HallelujahTsf LANGUAGES CXX RC)
+
+set(manifest "${CMAKE_CURRENT_SOURCE_DIR}/../../Cargo.toml")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${manifest}")
+file(STRINGS "${manifest}" version_line REGEX "^version = ")
+if(NOT version_line MATCHES "([0-9]+)[.]([0-9]+)[.]([0-9]+)")
+    message(FATAL_ERROR "Missing workspace version")
+endif()
+set_source_files_properties(../protocol/version.rc PROPERTIES COMPILE_DEFINITIONS
+    "MAJOR_VER=${CMAKE_MATCH_1};MINOR_VER=${CMAKE_MATCH_2};PATCH_VER=${CMAKE_MATCH_3}")
 
 if(CMAKE_SIZEOF_VOID_P EQUAL 8)
     set(HALLELUJAH_TSF_OUTPUT_NAME "HallelujahTsf64")
@@ -14,6 +23,7 @@ else()
 endif()
 
 add_library(HallelujahTsf SHARED
+    ../protocol/version.rc
     src/candidate_click.cpp
     src/class_factory.cpp
     src/dllmain.cpp

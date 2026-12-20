@@ -2,7 +2,18 @@
 
 > 面向 **Windows 11** 的现代化原生英文智能联想输入法。以开源 [Hallelujah IM](https://github.com/dongyuwei/hallelujahIM)（哈利路亚英文输入法）的离线智能联想引擎与数据资产为蓝本重构，专为英文高频输入与**学术英文论文写作**优化。
 
-> **当前状态**：`Phase 1` 完成 — 架构 ADR 已冻结，可编译的 Rust + C++20 工程骨架已就绪。
+> **v0.2.0 本地测试版** · Windows 11 · 右键托盘图标，选择「输入法设置」。
+
+## 候选窗口和输入偏好
+
+| 布局 | 选词与翻页 | 音标与释义 |
+| --- | --- | --- |
+| 竖排列表（默认） | ↑ ↓ 逐词，← → 或 PgUp / PgDn 翻页，1–8 选当前页 | 每词一行，过长时显示省略号 |
+| 横排网格（Verdant） | ↓ 展开，↑ ↓ 换行，← → 同行移动，1–7 选当前行 | 底部显示高亮词或鼠标悬停词的详情 |
+
+输入 prob 时，候选会显示为 prob**lem**、prob**ably**。可分别关闭补全加粗、音标与释义、选词后自动空格。Enter 始终不附加空格。按 Ctrl 加反引号也可开关释义。偏好随程序保存在 `dist/data/settings.ini`。
+
+运行 `./build.ps1 -Task All -Configuration Release` 会在测试通过后生成带版本号的 ZIP。解压后保留 `scripts` 和 `dist` 的相对位置。首次注册请参考下方注册说明。升级原目录前退出旧后端，并重新打开使用输入法的宿主程序。可用 `dist/HallelujahIME.exe --version` 核对版本。
 
 ---
 
@@ -10,7 +21,7 @@
 
 - **类中文输入法体验**：输入英文前缀即时出候选词，支持数字键 / 空格 / 回车选词上屏、单行 / 展开多行网格（5~9 列、最多 5 行）及底部 `[IPA]` 音标 + 中文释义独立行。
 - **纯离线英文智能引擎**：140k 词条常驻内存前缀索引（热路径 `< 0.05 ms`）、离线 SymSpell + Damerau-Levenshtein 拼写纠错、原生 Rust 版 `phonex` 模糊音纠错、`cedict_pinyin` 拼音反查英文、Text-Expander 缩写扩展及后续学术词库扩展。
-- **Windows 11 原生 UI**：基于 Rust + `windows` crate + Direct2D 1.1 / DirectWrite (`PerMonitorV2`) + Win11 DWM 圆角，默认提供 `Verdant` 皮肤，后续扩展全部 6 套主题皮肤。
+- **Windows 11 原生 UI**：基于 Rust + `windows` crate + Direct2D 1.1 / DirectWrite (`PerMonitorV2`) + Win11 DWM 圆角，提供高对比度竖排列表和 `Verdant` 横排网格。
 - **薄壳稳定架构（Route A）**：C++20 极薄 TSF COM DLL（`HallelujahTsf64.dll` / `HallelujahTsf32.dll`，`/MT` 静态 CRT）与单一 Rust 后端进程 `HallelujahIME.exe` 通过二进制长度前缀 Named Pipe 通信（兼容 UWP / AppContainer 沙箱，超时 15~20ms 自动 Fail-Open 透传，绝不拖垮宿主）。
 - **便携单目录生命周期**：解压即用，支持 `--register` / `--unregister`（自动设置 `ALL APPLICATION PACKAGES (RX)` ACL），不强制开机自启，托盘手动启停。
 
@@ -74,7 +85,7 @@ HallelujahIME-Win/
 
 [输入稳定性问题与复测步骤](docs/BUG_TRACKER.md) 记录了自动化覆盖范围和真机验收要求。
 
-> **安全提示**：开发期骨架不包含任何系统注册操作；TSF 真机联调必须通过后续显式提供的可逆脚本执行。
+> **注册与卸载**　构建不会注册输入法。首次使用时可在管理员 PowerShell 中运行 `./scripts/register_dev.ps1` 注册双架构 TSF 并为应用容器授予运行目录读取与执行权限。退出后端后运行 `./scripts/unregister_dev.ps1` 反注册。
 
 ---
 

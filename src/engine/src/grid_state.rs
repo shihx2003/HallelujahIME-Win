@@ -54,6 +54,35 @@ impl GridState {
         Self::new(candidate_count, DEFAULT_COLUMNS)
     }
 
+    /// Keep the same candidate across layout changes. In list mode a logical
+    /// grid row is a whole page, so digit lookup needs no special case.
+    pub(crate) fn select(&mut self, index: usize, vertical: bool) {
+        let index = index.min(self.candidate_count.saturating_sub(1));
+        self.active_row = index / self.columns;
+        self.active_column = index % self.columns;
+        self.expanded = !vertical && self.active_row > 0;
+        self.clamp_visible_window();
+    }
+
+    pub(crate) fn navigate_list(&mut self, forward: bool, page: bool) {
+        let index = self.selected_index();
+        let step = if page { self.columns } else { 1 };
+        if page
+            && ((forward && self.active_row + 1 >= self.total_rows())
+                || (!forward && self.active_row == 0))
+        {
+            return;
+        }
+        self.select(
+            if forward {
+                index.saturating_add(step)
+            } else {
+                index.saturating_sub(step)
+            },
+            true,
+        );
+    }
+
     /// Resets for a fresh candidate list, keeping the column count.
     pub fn reset(&mut self, candidate_count: usize) {
         *self = Self::new(candidate_count, self.columns);

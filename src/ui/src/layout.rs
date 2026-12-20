@@ -2,7 +2,7 @@
 //!
 //! Zero Win32 / HWND / Direct2D dependencies so all layout behavior is unit-testable headless.
 
-use hallelujah_protocol::{CaretRect, PanelSnapshot, WordAnnotation};
+use hallelujah_protocol::{CaretRect, PanelSnapshot, WordAnnotation, LIST_PAGE_SIZE};
 
 /// Minimum number of columns allowed in the grid (matches upstream `CandidatePanelState.m`).
 pub const GRID_MIN_COLUMNS: usize = 5;
@@ -209,6 +209,72 @@ pub fn clamp_grid_columns(raw_columns: usize) -> usize {
     cols.clamp(GRID_MIN_COLUMNS, GRID_MAX_COLUMNS)
 }
 
+pub const LIST_ROW_HEIGHT: f32 = 32.0;
+pub const LIST_GUTTER: f32 = 26.0;
+
+pub fn list_range(snapshot: &PanelSnapshot) -> std::ops::Range<usize> {
+    let count = snapshot.candidates.len();
+    let start =
+        snapshot.active_index.min(count.saturating_sub(1)) / LIST_PAGE_SIZE * LIST_PAGE_SIZE;
+    start..(start + LIST_PAGE_SIZE).min(count)
+}
+
+fn list_layout(snapshot: &PanelSnapshot, widths: &[f32], available: f32) -> PanelLayout {
+    let range = list_range(snapshot);
+    let widest = range
+        .clone()
+        .filter_map(|i| widths.get(i))
+        .copied()
+        .fold(0.0, f32::max);
+    let width = (widest + 2.0 * (PANEL_PADDING + CELL_PADDING_X)).clamp(180.0, 640.0);
+    let width = if available > 0.0 {
+        width.min(available)
+    } else {
+        width
+    };
+    let inner = (width - 2.0 * PANEL_PADDING).max(0.0);
+    let active_index = snapshot.active_index.min(snapshot.candidates.len() - 1);
+    let cells = range
+        .clone()
+        .enumerate()
+        .map(|(row, index)| {
+            let y = PANEL_PADDING + row as f32 * LIST_ROW_HEIGHT;
+            CellLayout {
+                index,
+                row,
+                col: 0,
+                digit: Some((row + 1) as u8),
+                active: index == active_index,
+                cell_rect: RectF::new(PANEL_PADDING, y, inner, LIST_ROW_HEIGHT),
+                pill_rect: RectF::new(
+                    PANEL_PADDING + LIST_GUTTER,
+                    y + 1.0,
+                    (inner - LIST_GUTTER).max(0.0),
+                    LIST_ROW_HEIGHT - 2.0,
+                ),
+                text_rect: RectF::new(
+                    PANEL_PADDING + CELL_PADDING_X,
+                    y,
+                    (inner - 2.0 * CELL_PADDING_X).max(0.0),
+                    LIST_ROW_HEIGHT,
+                ),
+            }
+        })
+        .collect();
+    PanelLayout {
+        width,
+        height: 2.0 * PANEL_PADDING + LIST_ROW_HEIGHT * range.len() as f32,
+        columns: 1,
+        total_rows: snapshot.candidates.len(),
+        rendered_rows: range.len(),
+        visible_row_offset: range.start,
+        active_index,
+        column_widths: vec![inner],
+        cells,
+        ..Default::default()
+    }
+}
+
 /// Compute the full DIP layout for `snapshot` given measured cell content widths
 /// (each entry corresponds to `number_gutter + word` advance width for `snapshot.candidates[i]`).
 ///
@@ -228,6 +294,9 @@ pub fn compute_panel_layout(
         return PanelLayout::default();
     }
 
+    if snapshot.vertical {
+        return list_layout(snapshot, cell_content_widths, max_work_width_dip);
+    }
     let columns = clamp_grid_columns(snapshot.grid_columns);
     let total_rows = count.div_ceil(columns);
     let rendered_rows = if snapshot.grid_expanded {
@@ -437,9 +506,24 @@ mod tests {
     }
 
     #[test]
+    fn list_hit_test_is_absolute_and_digits_restart_on_the_final_page() {
+        let snapshot = PanelSnapshot {
+            vertical: true,
+            candidates: make_candidates(10),
+            active_index: 9,
+            ..Default::default()
+        };
+        let layout = compute_panel_layout(&snapshot, &[800.0; 10], None, 0.0, |_| 0.0, 320.0);
+        assert_eq!(layout.width, 320.0);
+        assert_eq!(layout.cells.len(), 2);
+        assert_eq!(layout.cells[0].digit, Some(1));
+        assert_eq!(layout.hit_test_cell(20.0, 50.0), Some(9));
+        assert!(layout.cells[1].active);
+    }
+
+    #[test]
     fn single_row_collapsed_layout() {
         let snapshot = PanelSnapshot {
-            revision: 0,
             preedit: "alg".to_string(),
             candidates: make_candidates(10),
             active_index: 1,
@@ -450,6 +534,7 @@ mod tests {
                 ipa: "ˈælgərɪðəm".to_string(),
                 translations: vec!["n. 算法".to_string(), "计算程序".to_string()],
             }),
+            ..Default::default()
         };
         let widths = vec![60.0; 10];
         let ann = format_annotation(snapshot.active_annotation.as_ref(), true);
@@ -476,7 +561,6 @@ mod tests {
     fn expanded_grid_caps_at_five_rows_and_scrolls() {
         // 45 candidates, 7 cols => 7 rows total; expanded shows 5 rows starting at offset 2.
         let snapshot = PanelSnapshot {
-            revision: 0,
             preedit: "a".to_string(),
             candidates: make_candidates(45),
             active_index: 36, // row 5, col 1
@@ -484,6 +568,7 @@ mod tests {
             grid_expanded: true,
             visible_row_offset: 2,
             active_annotation: None,
+            ..Default::default()
         };
         let widths = vec![50.0; 45];
         let layout = compute_panel_layout(&snapshot, &widths, None, 0.0, |_| 0.0, 1920.0);
@@ -517,7 +602,6 @@ mod tests {
     #[test]
     fn footer_collapses_when_annotation_absent_or_hidden() {
         let snapshot = PanelSnapshot {
-            revision: 0,
             preedit: "alg".to_string(),
             candidates: make_candidates(5),
             active_index: 0,
@@ -528,6 +612,7 @@ mod tests {
                 ipa: "[test]".to_string(),
                 translations: vec!["测试".to_string()],
             }),
+            ..Default::default()
         };
         let widths = vec![50.0; 5];
 
@@ -576,7 +661,6 @@ mod tests {
     #[test]
     fn hit_test_returns_expected_candidate_indices() {
         let snapshot = PanelSnapshot {
-            revision: 0,
             preedit: "alg".to_string(),
             candidates: make_candidates(10),
             active_index: 0,
@@ -584,6 +668,7 @@ mod tests {
             grid_expanded: true,
             visible_row_offset: 0,
             active_annotation: None,
+            ..Default::default()
         };
         let widths = vec![60.0; 10];
         let layout = compute_panel_layout(&snapshot, &widths, None, 0.0, |_| 0.0, 1920.0);

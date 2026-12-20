@@ -21,7 +21,9 @@
 
 use hallelujah_protocol::{CandidateItem, KeyAction, KeyModifiers, PanelSnapshot, WordAnnotation};
 
-use crate::grid_state::{GridState, DEFAULT_COLUMNS};
+use crate::grid_state::GridState;
+pub use hallelujah_protocol::SessionConfig;
+use hallelujah_protocol::LIST_PAGE_SIZE;
 
 /// Virtual-key codes (Win32 `VK_*`) understood by the English session.
 pub mod vk {
@@ -160,27 +162,6 @@ impl SessionOutput {
     }
 }
 
-/// Configurable behaviour flags for [`InputSession`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SessionConfig {
-    /// Append a trailing space when committing with `Space` or digit `1..=9`.
-    pub commit_word_with_space: bool,
-    /// Fetch and expose `[IPA]` + Chinese gloss for the active candidate.
-    pub show_annotation: bool,
-    /// Grid panel columns (clamped to `5..=9`, default `7`).
-    pub grid_columns: usize,
-}
-
-impl Default for SessionConfig {
-    fn default() -> Self {
-        Self {
-            commit_word_with_space: true,
-            show_annotation: true,
-            grid_columns: DEFAULT_COLUMNS,
-        }
-    }
-}
-
 /// Per-focus English composition state machine.
 #[derive(Debug, Clone)]
 pub struct InputSession {
@@ -189,6 +170,8 @@ pub struct InputSession {
     candidates: Vec<CandidateItem>,
     grid: GridState,
     active_annotation: Option<WordAnnotation>,
+    list_page: Option<usize>,
+    page_annotations: Vec<Option<WordAnnotation>>,
 }
 
 impl Default for InputSession {
@@ -201,11 +184,20 @@ impl InputSession {
     /// Creates a new idle session with `config`.
     pub fn new(config: SessionConfig) -> Self {
         Self {
-            grid: GridState::new(0, config.grid_columns),
+            grid: GridState::new(
+                0,
+                if config.vertical {
+                    LIST_PAGE_SIZE
+                } else {
+                    config.grid_columns
+                },
+            ),
             config,
             raw_buffer: String::new(),
             candidates: Vec::new(),
             active_annotation: None,
+            list_page: None,
+            page_annotations: Vec::new(),
         }
     }
 
@@ -235,7 +227,28 @@ impl InputSession {
             crate::grid_state::MIN_COLUMNS,
             crate::grid_state::MAX_COLUMNS,
         );
-        self.grid = GridState::new(self.candidates.len(), self.config.grid_columns);
+        if !self.config.vertical {
+            let selected = self.grid.selected_index();
+            self.grid = GridState::new(self.candidates.len(), self.config.grid_columns);
+            self.grid.select(selected, false);
+        }
+    }
+
+    pub fn configure<P: CandidateProvider>(&mut self, provider: &P, config: SessionConfig) {
+        let selected = self.grid.selected_index();
+        if self.config.vertical != config.vertical
+            || self.config.grid_columns != config.grid_columns
+        {
+            let columns = if config.vertical {
+                LIST_PAGE_SIZE
+            } else {
+                config.grid_columns
+            };
+            self.grid = GridState::new(self.candidates.len(), columns);
+            self.grid.select(selected, config.vertical);
+        }
+        self.config = config;
+        self.refresh_annotation(provider);
     }
 
     /// Returns the active candidate word, falling back to `raw_buffer`.
@@ -256,6 +269,13 @@ impl InputSession {
         }
         PanelSnapshot {
             revision: 0,
+            vertical: self.config.vertical,
+            typed_prefix: if self.config.highlight_completion {
+                self.raw_buffer.clone()
+            } else {
+                String::new()
+            },
+            page_annotations: self.page_annotations.clone(),
             preedit: self.active_word().to_owned(),
             candidates: self.candidates.clone(),
             active_index: self.grid.selected_index(),
@@ -275,6 +295,8 @@ impl InputSession {
         self.raw_buffer.clear();
         self.candidates.clear();
         self.grid.reset(0);
+        self.list_page = None;
+        self.page_annotations.clear();
         self.active_annotation = None;
     }
 
@@ -399,6 +421,12 @@ impl InputSession {
 
     fn handle_arrow<P: CandidateProvider>(&mut self, provider: &P, arrow_vk: u16) -> SessionOutput {
         match arrow_vk {
+            vk::UP | vk::DOWN if self.config.vertical => {
+                self.grid.navigate_list(arrow_vk == vk::DOWN, false)
+            }
+            vk::LEFT | vk::RIGHT | vk::PAGE_UP | vk::PAGE_DOWN if self.config.vertical => self
+                .grid
+                .navigate_list(matches!(arrow_vk, vk::RIGHT | vk::PAGE_DOWN), true),
             vk::LEFT => self.grid.move_left(),
             vk::RIGHT => self.grid.move_right(),
             vk::UP => self.grid.move_up(),
@@ -439,11 +467,33 @@ impl InputSession {
     fn refresh_candidates<P: CandidateProvider>(&mut self, provider: &P) {
         self.candidates = provider.candidates(&self.raw_buffer);
         self.grid.reset(self.candidates.len());
+        self.list_page = None;
         self.refresh_annotation(provider);
     }
 
     fn refresh_annotation<P: CandidateProvider>(&mut self, provider: &P) {
-        if !self.config.show_annotation {
+        if self.config.vertical && self.config.show_annotation && !self.candidates.is_empty() {
+            let page = self.grid.active_row();
+            if self.list_page != Some(page) {
+                self.page_annotations = self
+                    .candidates
+                    .iter()
+                    .skip(page * LIST_PAGE_SIZE)
+                    .take(LIST_PAGE_SIZE)
+                    .map(|c| provider.annotation(&c.word))
+                    .collect();
+                self.list_page = Some(page);
+            }
+            self.active_annotation = self
+                .page_annotations
+                .get(self.grid.active_column())
+                .cloned()
+                .flatten();
+            return;
+        }
+        self.list_page = None;
+        self.page_annotations.clear();
+        if !self.config.show_annotation || !self.is_composing() {
             self.active_annotation = None;
             return;
         }
@@ -496,6 +546,46 @@ mod tests {
                 translations: vec!["n. 算法".to_owned()],
             })
         }
+    }
+
+    #[test]
+    fn list_page_selection_and_layout_change_keep_the_typed_prefix() {
+        let mut session = InputSession::new(SessionConfig {
+            vertical: true,
+            ..Default::default()
+        });
+        let first = session
+            .handle_key(&FakeProvider, KeyInput::letter('a'))
+            .snapshot;
+        assert_eq!(first.page_annotations.len(), 8);
+        assert!(first.page_annotations[2].is_some());
+        let down = session
+            .handle_key(&FakeProvider, KeyInput::key_down(vk::DOWN, None))
+            .snapshot;
+        assert_eq!(down.preedit, "and");
+        assert_eq!(down.typed_prefix, "a");
+        let end = session
+            .handle_key(&FakeProvider, KeyInput::key_down(vk::PAGE_DOWN, None))
+            .snapshot;
+        assert_eq!(end.active_index, 8);
+        assert_eq!(end.page_annotations.len(), 1);
+        session.configure(&FakeProvider, SessionConfig::default());
+        assert_eq!(session.snapshot().active_index, 8);
+        assert!(session.snapshot().grid_expanded);
+        session.configure(
+            &FakeProvider,
+            SessionConfig {
+                vertical: true,
+                commit_word_with_space: false,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            session
+                .handle_key(&FakeProvider, KeyInput::key_down(0x31, Some('1')))
+                .text,
+            "about"
+        );
     }
 
     #[test]

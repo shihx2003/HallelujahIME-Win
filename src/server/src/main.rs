@@ -3,6 +3,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod settings;
 use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -24,6 +25,7 @@ struct CliOptions {
     register: bool,
     unregister: bool,
     help: bool,
+    version: bool,
 }
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<CliOptions, String> {
@@ -35,6 +37,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<CliOptions, Stri
             "--log" => opts.log = true,
             "--register" => opts.register = true,
             "--unregister" => opts.unregister = true,
+            "--version" | "-V" => opts.version = true,
             "--help" | "-h" => opts.help = true,
             other => return Err(format!("unknown argument: {other}")),
         }
@@ -156,6 +159,7 @@ fn print_usage() {
          \x20 --log         Enable opt-in diagnostic file logging to data/logs/server.log\n\
          \x20 --register    Run scripts/register_dev.ps1 (requires Administrator)\n\
          \x20 --unregister  Run scripts/unregister_dev.ps1 (requires Administrator)\n\
+         \x20 --version, -V Print the build version\n\
          \x20 --help, -h    Print this help message\n\
          \n\
          Diagnostic flag files (off by default):\n\
@@ -214,6 +218,12 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    if opts.version {
+        ensure_console_attached();
+        println!("HallelujahIME-Win v{}", hallelujah_engine::version());
+        return ExitCode::SUCCESS;
+    }
 
     if opts.console || opts.headless || opts.help || opts.register || opts.unregister {
         ensure_console_attached();
@@ -383,10 +393,12 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    let settings_path = paths.data_dir.join("settings.ini");
+    let mut preferences = settings::load(&settings_path);
     let ui_config = UiConfig {
         theme: Theme::by_id(DEFAULT_SKIN),
         show_tray: true,
-        initial_show_annotations: true,
+        initial_show_annotations: preferences.show_annotation,
         tray_tooltip: format!("HallelujahIME-Win v{}", hallelujah_engine::version()),
     };
     let (ui_handle, ui_events, ui_join) = match start_ui_thread(ui_config) {
@@ -406,11 +418,12 @@ fn main() -> ExitCode {
             Arc::clone(&engine),
             UiHandleSink(ui_handle.clone()),
             Some(paths.substitutions_db.clone()),
-            true,
+            preferences.show_annotation,
         )
         .with_logger(logger.clone()),
     );
     {
+        dispatcher.configure(preferences);
         let tray_handle = ui_handle.clone();
         dispatcher.set_annotation_changed_callback(move |enabled| {
             tray_handle.set_show_annotations_checked(enabled);
@@ -447,7 +460,14 @@ fn main() -> ExitCode {
     }
 
     while !shutdown.load(Ordering::Acquire) {
+        let mut save_requested = false;
         match ui_events.recv_timeout(Duration::from_millis(100)) {
+            Ok(UiEvent::TraySettings) => ui_handle.show_settings(dispatcher.preferences()),
+            Ok(UiEvent::SaveSettings(config)) => {
+                dispatcher.configure(config);
+                ui_handle.set_show_annotations_checked(config.show_annotation);
+                save_requested = true;
+            }
             Ok(UiEvent::TrayToggleAnnotations) => {
                 let enabled = dispatcher.toggle_annotations();
                 ui_handle.set_show_annotations_checked(enabled);
@@ -502,6 +522,14 @@ fn main() -> ExitCode {
                 }
                 shutdown.store(true, Ordering::Release);
                 break;
+            }
+        }
+        // Persist on the server event loop, never inside the pipe key handler.
+        let current = dispatcher.preferences();
+        if current != preferences || save_requested {
+            preferences = current;
+            if settings::save(&settings_path, current).is_err() {
+                ui_handle.settings_error();
             }
         }
     }

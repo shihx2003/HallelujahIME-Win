@@ -60,11 +60,7 @@ struct SessionEntry {
 }
 
 impl SessionEntry {
-    fn new(pid: u32, process_name: String, show_annotation: bool) -> Self {
-        let config = SessionConfig {
-            show_annotation,
-            ..SessionConfig::default()
-        };
+    fn new(pid: u32, process_name: String, config: SessionConfig) -> Self {
         Self {
             session: InputSession::new(config),
             pid,
@@ -85,7 +81,7 @@ struct ServerState {
     panel_visible_session: Option<SessionKey>,
     revision: u64,
     pending_click: Option<(usize, Instant)>,
-    show_annotations: bool,
+    config: SessionConfig,
 }
 
 impl ServerState {
@@ -95,15 +91,18 @@ impl ServerState {
             panel_visible_session: None,
             revision: 0,
             pending_click: None,
-            show_annotations: initial_show_annotations,
+            config: SessionConfig {
+                show_annotation: initial_show_annotations,
+                ..Default::default()
+            },
         }
     }
 
     fn get_or_create_session(&mut self, session_id: SessionKey) -> &mut SessionEntry {
-        let show_annotations = self.show_annotations;
+        let config = self.config;
         self.sessions
             .entry(session_id)
-            .or_insert_with(|| SessionEntry::new(0, String::new(), show_annotations))
+            .or_insert_with(|| SessionEntry::new(0, String::new(), config))
     }
 }
 
@@ -233,7 +232,8 @@ impl<U: UiSink> ServerDispatcher<U> {
         let _order = lock(&self.dispatch_order);
         let (mut snapshot, caret) = {
             let state = lock(&self.state);
-            if !state.show_annotations || revision != state.revision {
+            if state.config.vertical || !state.config.show_annotation || revision != state.revision
+            {
                 return;
             }
             let Some(key) = state.panel_visible_session else {
@@ -315,7 +315,7 @@ impl<U: UiSink> ServerDispatcher<U> {
 
     /// Returns whether `[IPA]` / Chinese annotations are currently enabled.
     pub fn show_annotations(&self) -> bool {
-        lock(&self.state).show_annotations
+        lock(&self.state).config.show_annotation
     }
 
     /// Returns the number of tracked sessions.
@@ -323,42 +323,41 @@ impl<U: UiSink> ServerDispatcher<U> {
         lock(&self.state).sessions.len()
     }
 
-    /// Toggles annotation visibility globally across all existing and future sessions.
+    pub fn preferences(&self) -> SessionConfig {
+        lock(&self.state).config
+    }
+
+    pub fn configure(&self, config: SessionConfig) {
+        let _order = lock(&self.dispatch_order);
+        self.apply_preferences(config);
+    }
+
     pub fn toggle_annotations(&self) -> bool {
         let _order = lock(&self.dispatch_order);
-        let toggle_key = KeyInput {
-            vk: vk::OEM_3,
-            unicode_char: u32::from('`'),
-            modifiers: KeyModifiers::CTRL,
-            is_key_down: true,
-        };
+        let mut config = self.preferences();
+        config.show_annotation = !config.show_annotation;
+        self.apply_preferences(config);
+        config.show_annotation
+    }
 
-        let (new_enabled, ui_cmd) = {
+    fn apply_preferences(&self, config: SessionConfig) {
+        let cmd = {
             let mut state = lock(&self.state);
-            let new_enabled = !state.show_annotations;
-            state.show_annotations = new_enabled;
-
-            let mut ui_cmd = UiCommand::None;
-            let active_visible = state.panel_visible_session;
+            state.config = config;
+            let visible = state.panel_visible_session;
+            let mut cmd = UiCommand::None;
             for (&sid, entry) in &mut state.sessions {
-                if entry.session.show_annotation() != new_enabled {
-                    let out = entry.session.handle_key(self.engine.as_ref(), toggle_key);
-                    if active_visible == Some(sid)
-                        && out.show_candidates
-                        && !out.snapshot.candidates.is_empty()
-                    {
-                        ui_cmd = UiCommand::UpdatePanel {
-                            snapshot: out.snapshot,
-                            caret: entry.last_caret,
-                        };
-                    }
+                entry.session.configure(self.engine.as_ref(), config);
+                if visible == Some(sid) && entry.session.is_composing() {
+                    cmd = UiCommand::UpdatePanel {
+                        snapshot: entry.session.snapshot(),
+                        caret: entry.last_caret,
+                    };
                 }
             }
-            (new_enabled, ui_cmd)
+            cmd
         };
-
-        self.apply_ui_cmd(ui_cmd, None);
-        new_enabled
+        self.apply_ui_cmd(cmd, None);
     }
 
     /// Cleans up all sessions belonging to a disconnected client pipe and forces
@@ -523,11 +522,10 @@ impl<U: UiSink> ServerDispatcher<U> {
         let _order = lock(&self.dispatch_order);
         let ui_cmd = {
             let mut state = lock(&self.state);
-            let show_annotations = state.show_annotations;
-            state.sessions.insert(
-                session_id,
-                SessionEntry::new(pid, process_name, show_annotations),
-            );
+            let config = state.config;
+            state
+                .sessions
+                .insert(session_id, SessionEntry::new(pid, process_name, config));
 
             if state.panel_visible_session == Some(session_id) {
                 state.panel_visible_session = None;
@@ -670,7 +668,7 @@ impl<U: UiSink> ServerDispatcher<U> {
         let (response, ui_cmd, annotation_changed, meta) = {
             let mut state = lock(&self.state);
 
-            let prev_global = state.show_annotations;
+            let prev_global = state.config.show_annotation;
             let (out, caret, after_session_flag, is_composing) = {
                 let entry = state.get_or_create_session(session_id);
                 let out = entry.session.handle_key(self.engine.as_ref(), key_input);
@@ -683,7 +681,7 @@ impl<U: UiSink> ServerDispatcher<U> {
             };
 
             let annotation_changed = if after_session_flag != prev_global {
-                state.show_annotations = after_session_flag;
+                state.config.show_annotation = after_session_flag;
                 // Keep other existing sessions in sync with the Ctrl+` toggle.
                 let toggle_key = KeyInput {
                     vk: vk::OEM_3,

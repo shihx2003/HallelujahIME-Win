@@ -16,18 +16,18 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteInlineObject, IDWriteTextFormat, IDWriteTextLayout,
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS,
-    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
-    DWRITE_WORD_WRAPPING_WRAP,
+    DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
 use crate::layout::{compute_panel_layout, format_annotation, PanelLayout, FOOTER_PADDING_X};
 use crate::Theme;
 
-const WORD_FONT_SIZE: f32 = 14.0;
-const NUMBER_FONT_SIZE: f32 = 11.0;
+const WORD_FONT_SIZE: f32 = 15.0;
+const NUMBER_FONT_SIZE: f32 = 12.0;
 const DETAIL_FONT_SIZE: f32 = 14.0;
 const NUMBER_GAP_DIP: f32 = 5.0;
 
@@ -62,7 +62,48 @@ fn to_utf16(text: &str) -> Vec<u16> {
     text.encode_utf16().collect()
 }
 
+fn completion_range(word: &str, prefix: &str) -> Option<DWRITE_TEXT_RANGE> {
+    if prefix.is_empty()
+        || !prefix.is_ascii()
+        || word.len() <= prefix.len()
+        || !word.get(..prefix.len())?.eq_ignore_ascii_case(prefix)
+    {
+        return None;
+    }
+    Some(DWRITE_TEXT_RANGE {
+        startPosition: prefix.len() as u32,
+        length: word[prefix.len()..].encode_utf16().count() as u32,
+    })
+}
+
+// Assign Chinese glyphs explicitly instead of relying on the host locale's fallback.
+// DirectWrite positions are UTF-16 units, including supplementary characters.
+fn style_chinese(layout: &IDWriteTextLayout, text: &str, size: f32) -> WinResult<()> {
+    let mut start = None;
+    let mut pos = 0u32;
+    for ch in text.chars().chain(std::iter::once('\0')) {
+        if matches!(ch as u32, 0x3000..=0x303f|0x3400..=0x9fff|0xf900..=0xfaff|0xff01..=0xff60|0x20000..=0x323af)
+        {
+            start.get_or_insert(pos);
+        } else if let Some(first) = start.take() {
+            let range = DWRITE_TEXT_RANGE {
+                startPosition: first,
+                length: pos - first,
+            };
+            unsafe {
+                layout.SetFontFamilyName(w!("Microsoft YaHei UI"), range)?;
+                layout.SetFontSize(size, range)?;
+            }
+        }
+        pos += ch.len_utf16() as u32;
+    }
+    Ok(())
+}
+
 struct CachedBrushes {
+    list_digit: ID2D1SolidColorBrush,
+    list_selection: ID2D1SolidColorBrush,
+    list_active: ID2D1SolidColorBrush,
     border: ID2D1SolidColorBrush,
     word: ID2D1SolidColorBrush,
     word_active: ID2D1SolidColorBrush,
@@ -79,6 +120,9 @@ impl CachedBrushes {
         // SAFETY: `rt` is a valid live render target on the UI thread.
         unsafe {
             Ok(Self {
+                list_digit: rt.CreateSolidColorBrush(&rgb_to_colorf(0x2855C5, 1.0), None)?,
+                list_selection: rt.CreateSolidColorBrush(&rgb_to_colorf(0x111419, 1.0), None)?,
+                list_active: rt.CreateSolidColorBrush(&rgb_to_colorf(0xffffff, 1.0), None)?,
                 border: rt.CreateSolidColorBrush(&rgb_to_colorf(theme.border, 1.0), None)?,
                 word: rt.CreateSolidColorBrush(&rgb_to_colorf(theme.word, 1.0), None)?,
                 word_active: rt
@@ -101,6 +145,7 @@ struct CachedCellVisual {
 
 #[derive(Default)]
 struct CachedScene {
+    vertical: bool,
     layout: PanelLayout,
     cells: Vec<CachedCellVisual>,
     footer_layout: Option<IDWriteTextLayout>,
@@ -144,7 +189,7 @@ impl Renderer {
             let word_fmt = dwrite_factory.CreateTextFormat(
                 w!("Segoe UI"),
                 None,
-                DWRITE_FONT_WEIGHT_MEDIUM,
+                DWRITE_FONT_WEIGHT_NORMAL,
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
                 WORD_FONT_SIZE,
@@ -163,7 +208,7 @@ impl Renderer {
             word_fmt.SetTrimming(&trimming, Some(&word_trim_sign))?;
 
             let number_fmt = dwrite_factory.CreateTextFormat(
-                w!("Consolas"),
+                w!("Segoe UI"),
                 None,
                 DWRITE_FONT_WEIGHT_MEDIUM,
                 DWRITE_FONT_STYLE_NORMAL,
@@ -281,8 +326,18 @@ impl Renderer {
         } else {
             0
         };
-        let first_index = visible_row_offset * columns;
-        let last_index = count.min(first_index + rendered_rows * columns);
+        let first = visible_row_offset * columns;
+        let range = if snapshot.vertical {
+            crate::layout::list_range(snapshot)
+        } else {
+            first..count.min(first + rendered_rows * columns)
+        };
+        let (first_index, last_index) = (range.start, range.end);
+        let gutter = if snapshot.vertical {
+            crate::layout::LIST_GUTTER
+        } else {
+            self.number_gutter_dip
+        };
 
         // Measure only the visible window; keep Vec parallel to `snapshot.candidates`.
         let mut cell_content_widths = vec![0.0_f32; count];
@@ -298,23 +353,49 @@ impl Renderer {
                 .take(last_index)
                 .skip(first_index)
             {
-                let utf16 = to_utf16(&item.word);
+                let mut line = item.word.clone();
+                if snapshot.vertical {
+                    let annotation = snapshot
+                        .page_annotations
+                        .get(idx - first_index)
+                        .and_then(Option::as_ref);
+                    if let Some(detail) = format_annotation(annotation, show_annotations) {
+                        line.push_str("  ");
+                        line.push_str(&detail.replace(['\r', '\n'], " "));
+                    }
+                }
+                let utf16 = to_utf16(&line);
                 let text_layout = self.dwrite_factory.CreateTextLayout(
                     &utf16,
                     &self.word_fmt,
                     2048.0,
                     crate::layout::ROW_HEIGHT,
                 )?;
+                if snapshot.vertical {
+                    let word_len = item.word.encode_utf16().count() as u32;
+                    text_layout.SetFontSize(
+                        17.0,
+                        DWRITE_TEXT_RANGE {
+                            startPosition: 0,
+                            length: word_len,
+                        },
+                    )?;
+                }
+                style_chinese(&text_layout, &line, 14.5)?;
+                if let Some(range) = completion_range(&item.word, &snapshot.typed_prefix) {
+                    text_layout.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range)?;
+                }
                 let mut metrics = DWRITE_TEXT_METRICS::default();
                 text_layout.GetMetrics(&mut metrics)?;
-                cell_content_widths[idx] =
-                    self.number_gutter_dip + metrics.widthIncludingTrailingWhitespace.ceil();
+                cell_content_widths[idx] = gutter + metrics.widthIncludingTrailingWhitespace.ceil();
                 measured_words.push((idx, text_layout));
             }
         }
 
-        let annotation_text =
-            format_annotation(snapshot.active_annotation.as_ref(), show_annotations);
+        let annotation_text = format_annotation(
+            snapshot.active_annotation.as_ref(),
+            show_annotations && !snapshot.vertical,
+        );
 
         let mut footer_unwrapped_width = 0.0_f32;
         let mut footer_layout: Option<IDWriteTextLayout> = None;
@@ -328,6 +409,7 @@ impl Renderer {
                     4096.0,
                     256.0,
                 )?;
+                style_chinese(&single_line, text, 13.5)?;
                 single_line.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
                 let mut metrics = DWRITE_TEXT_METRICS::default();
                 single_line.GetMetrics(&mut metrics)?;
@@ -339,6 +421,7 @@ impl Renderer {
                     4096.0,
                     256.0,
                 )?;
+                style_chinese(&wrap_layout, text, 13.5)?;
                 footer_layout = Some(wrap_layout);
             }
         }
@@ -406,7 +489,7 @@ impl Renderer {
                 }
             };
 
-            let max_word_w = (cell.text_rect.width - self.number_gutter_dip).max(1.0);
+            let max_word_w = (cell.text_rect.width - gutter).max(1.0);
             unsafe {
                 let _ = word_layout.SetMaxWidth(max_word_w);
                 let _ = word_layout.SetMaxHeight(cell.text_rect.height.max(1.0));
@@ -414,15 +497,28 @@ impl Renderer {
             }
 
             let digit_layout = if let Some(digit) = cell.digit {
-                let s = digit.to_string();
+                let s = if snapshot.vertical {
+                    format!("{digit}.")
+                } else {
+                    digit.to_string()
+                };
                 let utf16 = to_utf16(&s);
                 unsafe {
                     let dl = self.dwrite_factory.CreateTextLayout(
                         &utf16,
                         &self.number_fmt,
-                        self.number_gutter_dip.max(8.0),
+                        gutter.max(8.0),
                         cell.text_rect.height.max(1.0),
                     )?;
+                    if snapshot.vertical {
+                        dl.SetFontSize(
+                            16.0,
+                            DWRITE_TEXT_RANGE {
+                                startPosition: 0,
+                                length: utf16.len() as u32,
+                            },
+                        )?;
+                    }
                     Some(dl)
                 }
             } else {
@@ -436,6 +532,7 @@ impl Renderer {
         }
 
         self.scene = CachedScene {
+            vertical: snapshot.vertical,
             layout,
             cells: cached_cells,
             footer_layout,
@@ -536,7 +633,12 @@ impl Renderer {
             return Ok(());
         };
         let layout = &self.scene.layout;
-        let pill_radius = (self.theme.corner_radius - 2.0).max(0.0);
+        let vertical = self.scene.vertical;
+        let pill_radius = if vertical {
+            3.0
+        } else {
+            (self.theme.corner_radius - 2.0).max(0.0)
+        };
         let bg_color = rgb_to_colorf(self.theme.background, 1.0);
 
         // SAFETY: All Direct2D/DirectWrite objects belong to this UI thread and remain alive.
@@ -572,7 +674,9 @@ impl Renderer {
                         radiusX: pill_radius,
                         radiusY: pill_radius,
                     };
-                    let fill_brush = if cell.active {
+                    let fill_brush = if vertical && cell.active {
+                        &brushes.list_selection
+                    } else if cell.active {
                         &brushes.pill
                     } else {
                         &brushes.pill_hover
@@ -581,12 +685,13 @@ impl Renderer {
                 }
 
                 if let Some(ref digit_layout) = visual.digit_layout {
-                    let num_brush = if cell.active {
+                    let num_brush = if vertical {
+                        &brushes.list_digit
+                    } else if cell.active {
                         &brushes.number_active
                     } else {
                         &brushes.number
                     };
-                    // Small optical nudge keeps 11 DIP Consolas digits level with 14 DIP Segoe UI.
                     let origin = D2D_POINT_2F {
                         x: cell.text_rect.x,
                         y: cell.text_rect.y + 0.5,
@@ -594,13 +699,20 @@ impl Renderer {
                     rt.DrawTextLayout(origin, digit_layout, num_brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 }
 
-                let word_brush = if cell.active {
+                let word_brush = if vertical && cell.active {
+                    &brushes.list_active
+                } else if cell.active {
                     &brushes.word_active
                 } else {
                     &brushes.word
                 };
                 let word_origin = D2D_POINT_2F {
-                    x: cell.text_rect.x + self.number_gutter_dip,
+                    x: cell.text_rect.x
+                        + if vertical {
+                            crate::layout::LIST_GUTTER
+                        } else {
+                            self.number_gutter_dip
+                        },
                     y: cell.text_rect.y,
                 };
                 rt.DrawTextLayout(
@@ -647,4 +759,18 @@ impl Renderer {
 #[allow(dead_code)]
 fn _assert_d2d_interface_available() {
     let _ = ID2D1Factory::IID;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn emphasis_uses_only_the_untyped_suffix() {
+        let range = completion_range("Problem", "prob").unwrap();
+        assert_eq!((range.startPosition, range.length), (4, 3));
+        assert!(completion_range("butter", "buter").is_none());
+        assert!(completion_range("测试", "ceshi").is_none());
+        assert!(completion_range("prob", "prob").is_none());
+        assert!(completion_range("problem", "").is_none());
+    }
 }
