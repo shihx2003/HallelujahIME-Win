@@ -48,8 +48,8 @@ struct AppState {
     taskbar_created_msg: u32,
     dpi: u32,
     show_annotations: bool,
-    open_settings: Option<hallelujah_protocol::SessionConfig>,
-    settings_error: bool,
+    open_settings: Option<crate::Preferences>,
+    settings_error: Option<&'static str>,
     visible: bool,
     hovered_index: Option<usize>,
     tracking_mouse_leave: bool,
@@ -106,7 +106,7 @@ impl AppState {
                     layout_dirty = true;
                 }
                 UiCommand::ShowSettings(config) => self.open_settings = Some(config),
-                UiCommand::SettingsError => self.settings_error = true,
+                UiCommand::SettingsError(message) => self.settings_error = Some(message),
                 UiCommand::SetTheme(theme) => {
                     self.renderer.set_theme(theme);
                     theme_changed = true;
@@ -537,7 +537,7 @@ fn run_ui_loop(
             dpi,
             show_annotations: config.initial_show_annotations,
             open_settings: None,
-            settings_error: false,
+            settings_error: None,
             visible: false,
             hovered_index: None,
             tracking_mouse_leave: false,
@@ -570,7 +570,7 @@ fn run_ui_loop(
                 if let Some(d) = &dialog {
                     d.show(preferences);
                 } else {
-                    crate::settings::report_error(false);
+                    crate::settings::report_error("Unable to open Preferences.");
                 }
             }
             if checked != (*state_ptr).show_annotations {
@@ -579,8 +579,8 @@ fn run_ui_loop(
                     d.set_annotations(checked);
                 }
             }
-            if std::mem::take(&mut (*state_ptr).settings_error) {
-                crate::settings::report_error(true);
+            if let Some(message) = (*state_ptr).settings_error.take() {
+                crate::settings::report_error(message);
             }
         }
 

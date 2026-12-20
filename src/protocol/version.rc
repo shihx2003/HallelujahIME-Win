@@ -1,4 +1,5 @@
 #include <winver.h>
+100 ICON "HallelujahIME.ico"
 #define AS_TEXT_(v) #v
 #define AS_TEXT(v) AS_TEXT_(v)
 #define VERSION AS_TEXT(MAJOR_VER) "." AS_TEXT(MINOR_VER) "." AS_TEXT(PATCH_VER)

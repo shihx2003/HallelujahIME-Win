@@ -341,6 +341,8 @@ pub struct SessionConfig {
     pub highlight_completion: bool,
     pub commit_word_with_space: bool,
     pub show_annotation: bool,
+    pub pinyin: bool,
+    pub raw_position: usize,
     pub grid_columns: usize,
 }
 
@@ -351,6 +353,8 @@ impl Default for SessionConfig {
             highlight_completion: true,
             commit_word_with_space: true,
             show_annotation: true,
+            pinyin: true,
+            raw_position: 1,
             grid_columns: 7,
         }
     }

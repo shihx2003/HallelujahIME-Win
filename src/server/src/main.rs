@@ -462,8 +462,23 @@ fn main() -> ExitCode {
     while !shutdown.load(Ordering::Acquire) {
         let mut save_requested = false;
         match ui_events.recv_timeout(Duration::from_millis(100)) {
-            Ok(UiEvent::TraySettings) => ui_handle.show_settings(dispatcher.preferences()),
-            Ok(UiEvent::SaveSettings(config)) => {
+            Ok(UiEvent::TraySettings) => ui_handle.show_settings(hallelujah_ui::Preferences {
+                config: dispatcher.preferences(),
+                substitutions: engine.substitutions(),
+            }),
+            Ok(UiEvent::SaveSettings {
+                preferences: updated,
+                original,
+            }) => {
+                if original != updated.substitutions
+                    && engine
+                        .edit_substitutions(&original, &updated.substitutions)
+                        .is_err()
+                {
+                    ui_handle.settings_error("Changes were not saved. Reload substitutions and check write access to the data folder.");
+                    continue;
+                }
+                let config = updated.config;
                 dispatcher.configure(config);
                 ui_handle.set_show_annotations_checked(config.show_annotation);
                 save_requested = true;
@@ -485,6 +500,7 @@ fn main() -> ExitCode {
                     if let Some(log) = &logger {
                         log.log("tray", &format!("ReloadSubstitutions failed err={err}"));
                     }
+                    ui_handle.settings_error("Could not reload substitutions.");
                     if opts.console {
                         eprintln!("Failed to reload substitutions: {err}");
                     }
@@ -529,7 +545,7 @@ fn main() -> ExitCode {
         if current != preferences || save_requested {
             preferences = current;
             if settings::save(&settings_path, current).is_err() {
-                ui_handle.settings_error();
+                ui_handle.settings_error("Preferences applied for this session only. Check write access to data/settings.ini.");
             }
         }
     }

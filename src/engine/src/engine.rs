@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use hallelujah_protocol::{CandidateItem, CandidateSource, WordAnnotation};
+use hallelujah_protocol::{CandidateItem, CandidateSource, SessionConfig, WordAnnotation};
 
 use crate::error::EngineResult;
 use crate::prefix_index::{PrefixIndex, WordEntry};
@@ -295,8 +295,30 @@ impl Engine {
         lock(&self.substitutions).all()
     }
 
+    pub fn edit_substitutions(
+        &self,
+        before: &[(String, String)],
+        after: &[(String, String)],
+    ) -> EngineResult<()> {
+        lock(&self.substitutions).edit(before, after)
+    }
+
     /// The ordered, deduplicated candidate list for `input` (see module docs).
     pub fn candidates(&self, input: &str) -> Vec<CandidateItem> {
+        self.configured_candidates(input, SessionConfig::default())
+    }
+}
+
+impl CandidateProvider for Engine {
+    fn candidates(&self, input: &str) -> Vec<CandidateItem> {
+        Engine::candidates(self, input)
+    }
+
+    fn annotation(&self, word: &str) -> Option<WordAnnotation> {
+        Engine::annotation(self, word)
+    }
+
+    fn configured_candidates(&self, input: &str, config: SessionConfig) -> Vec<CandidateItem> {
         if input.is_empty() {
             return Vec::new();
         }
@@ -332,7 +354,11 @@ impl Engine {
                 && typed_frequency == 0
                 && !self.index.contains_word(&lower)
                 && completions.len() < TYPO_MAX_PREFIX_HITS);
-        let pinyin = self.pinyin_candidates(&lower);
+        let pinyin = if config.pinyin {
+            self.pinyin_candidates(&lower)
+        } else {
+            Vec::new()
+        };
         let pinyin_first = completions.is_empty() && !pinyin.is_empty();
         if pinyin_first {
             self.push_pinyin(&mut list, pinyin.iter());
@@ -354,24 +380,33 @@ impl Engine {
             self.push_pinyin(&mut list, pinyin.iter());
         }
 
-        list.into_items()
+        let mut items = list.into_items();
+        // Reorder only pure pinyin results. Never displace a substitution or
+        // change an English prefix, and keep unrelated spell corrections behind it.
+        if pinyin_first
+            && config.raw_position > 1
+            && items
+                .first()
+                .is_some_and(|c| c.source == CandidateSource::Exact)
+        {
+            let end = items
+                .iter()
+                .skip(1)
+                .take(config.raw_position.min(9) - 1)
+                .take_while(|c| c.source == CandidateSource::Pinyin)
+                .count();
+            items[..=end].rotate_left(1);
+        }
+        items
     }
+}
 
+impl Engine {
     fn push_pinyin<'a>(&self, list: &mut CandidateList, words: impl Iterator<Item = &'a String>) {
         for word in words {
             let frequency = self.index.frequency_of(word).unwrap_or(0);
             list.push(word.clone(), CandidateSource::Pinyin, frequency);
         }
-    }
-}
-
-impl CandidateProvider for Engine {
-    fn candidates(&self, input: &str) -> Vec<CandidateItem> {
-        Engine::candidates(self, input)
-    }
-
-    fn annotation(&self, word: &str) -> Option<WordAnnotation> {
-        Engine::annotation(self, word)
     }
 }
 
@@ -585,6 +620,18 @@ mod tests {
         let candidates = engine.candidates("suanfa");
         assert_eq!(candidates[0].word, "suanfa");
         assert_eq!(candidates[1].word, "算法");
+        let mut config = SessionConfig {
+            raw_position: 2,
+            ..Default::default()
+        };
+        let reordered = engine.configured_candidates("suanfa", config);
+        assert_eq!(reordered[0].word, "算法");
+        assert_eq!(reordered[1].word, "suanfa");
+        config.pinyin = false;
+        assert!(engine
+            .configured_candidates("suanfa", config)
+            .iter()
+            .all(|item| item.source != CandidateSource::Pinyin));
         let algorithm = candidates.iter().find(|c| c.word == "algorithm");
         assert_eq!(algorithm.map(|c| c.source), Some(CandidateSource::Pinyin));
     }

@@ -2,14 +2,19 @@
 
 > 面向 **Windows 11** 的现代化原生英文智能联想输入法。以开源 [Hallelujah IM](https://github.com/dongyuwei/hallelujahIM)（哈利路亚英文输入法）的离线智能联想引擎与数据资产为蓝本重构，专为英文高频输入与**学术英文论文写作**优化。
 
-> **v0.2.1 本地测试版** · Windows 11 · 右键托盘图标，选择「输入法设置」，选中布局后点击「保存」。
+> **v0.3.0 本地测试版** · Windows 11 · 右键绿色 H 托盘图标，点击 **Preferences…**，选择 **Skin** 后点击 **Save**。
 
 ## 候选窗口和输入偏好
 
-| 布局 | 选词与翻页 | 音标与释义 |
+| Skin | 选词与翻页 | 音标与释义 |
 | --- | --- | --- |
-| 竖排列表（默认） | ↑ ↓ 逐词，← → 或 PgUp / PgDn 翻页，1–8 选当前页 | 每词一行，过长时显示省略号 |
-| 横排网格（Verdant） | ↓ 展开，↑ ↓ 换行，← → 同行移动，1–7 选当前行 | 底部显示高亮词或鼠标悬停词的详情 |
+| Green - Vertical（默认） | ↑ ↓ 逐词，← → 或 PgUp / PgDn 翻页，1–8 选当前页 | 每词一行，过长时显示省略号 |
+| Green - Horizontal | ↓ 展开，↑ ↓ 换行，← → 同行移动，数字键选当前行。Grid columns 可设为 5–9，默认 7 | 底部显示高亮词或鼠标悬停词的详情 |
+
+**Preferences** 中的皮肤预览使用英文示例。实际候选仍显示离线词典中的音标和中文释义。旧版 `layout` 配置可继续读取，保存时转换为 `skin` 标识。
+
+- **Enable pinyin lookup** 控制离线拼音反查。**Raw pinyin position** 设定原始拼音在拼音候选中的顺序，默认第 1 位。仅在没有英文前缀匹配且无优先缩写时重排。
+- **Substitutions** 管理本地缩写。输入纯英文字母的 Shortcut 及对应的 Expansion，点击 **Add**。选中一行点击 **Remove** 可移除。**Save** 提交，**Cancel** 放弃。数据保存在 `dist/data/substitutions.sqlite3`，不会进入发布包。
 
 输入 prob 时，候选会显示为 prob**lem**、prob**ably**。可分别关闭补全加粗、音标与释义、选词后自动空格。Enter 始终不附加空格。按 Ctrl 加反引号也可开关释义。偏好随程序保存在 `dist/data/settings.ini`。
 

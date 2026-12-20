@@ -61,13 +61,28 @@ impl Theme {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Preferences {
+    pub config: SessionConfig,
+    pub substitutions: Vec<(String, String)>,
+}
+
 /// Events emitted by the UI thread back to the backend server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiEvent {
-    CandidateClicked { revision: u64, index: usize },
-    CandidateHovered { revision: u64, index: Option<usize> },
+    CandidateClicked {
+        revision: u64,
+        index: usize,
+    },
+    CandidateHovered {
+        revision: u64,
+        index: Option<usize>,
+    },
     TraySettings,
-    SaveSettings(SessionConfig),
+    SaveSettings {
+        preferences: Preferences,
+        original: Vec<(String, String)>,
+    },
     TrayToggleAnnotations,
     TrayReloadSubstitutions,
     TrayOpenDataDir,
@@ -125,8 +140,8 @@ pub(crate) enum UiCommand {
     UpdateCaret(CaretRect),
     HidePanel,
     SetShowAnnotationsChecked(bool),
-    ShowSettings(SessionConfig),
-    SettingsError,
+    ShowSettings(Preferences),
+    SettingsError(&'static str),
     SetTheme(Theme),
     Quit,
 }
@@ -197,11 +212,11 @@ impl UiHandle {
             .push(UiCommand::SetShowAnnotationsChecked(checked));
     }
 
-    pub fn show_settings(&self, config: SessionConfig) {
+    pub fn show_settings(&self, config: Preferences) {
         self.queue.push(UiCommand::ShowSettings(config));
     }
-    pub fn settings_error(&self) {
-        self.queue.push(UiCommand::SettingsError);
+    pub fn settings_error(&self, message: &'static str) {
+        self.queue.push(UiCommand::SettingsError(message));
     }
 
     pub fn set_theme(&self, theme: Theme) {

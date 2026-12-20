@@ -140,7 +140,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     println!("Hovered candidate #{}: {}", index + 1, word);
                 }
             }
-            Ok(UiEvent::TraySettings | UiEvent::SaveSettings(_)) => {}
+            Ok(UiEvent::TraySettings | UiEvent::SaveSettings { .. }) => {}
             Ok(UiEvent::TrayToggleAnnotations) => {
                 show_annotations = !show_annotations;
                 handle.set_show_annotations_checked(show_annotations);

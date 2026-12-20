@@ -11,7 +11,10 @@ file(STRINGS "${manifest}" version_line REGEX "^version = ")
 if(NOT version_line MATCHES "([0-9]+)[.]([0-9]+)[.]([0-9]+)")
     message(FATAL_ERROR "Missing workspace version")
 endif()
-set_source_files_properties(../protocol/version.rc PROPERTIES COMPILE_DEFINITIONS
+set_source_files_properties(../protocol/version.rc PROPERTIES
+    OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../../assets/HallelujahIME.ico"
+    INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/../../assets"
+    COMPILE_DEFINITIONS
     "MAJOR_VER=${CMAKE_MATCH_1};MINOR_VER=${CMAKE_MATCH_2};PATCH_VER=${CMAKE_MATCH_3}")
 
 if(CMAKE_SIZEOF_VOID_P EQUAL 8)

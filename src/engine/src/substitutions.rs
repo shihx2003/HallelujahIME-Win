@@ -109,6 +109,52 @@ impl SubstitutionStore {
         Ok(deleted > 0 || cached)
     }
 
+    /// Apply the dialog's edits as one transaction. A stale editor must never
+    /// overwrite a newer entry or remove another writer's changes.
+    pub fn edit(
+        &mut self,
+        before: &[(String, String)],
+        after: &[(String, String)],
+    ) -> EngineResult<()> {
+        if before == after {
+            return Ok(());
+        }
+        let stale = EngineError::InvalidInput("substitutions changed since opening preferences");
+        if before != self.all() {
+            return Err(stale);
+        }
+        let next: HashMap<_, _> = after.iter().cloned().collect();
+        if next.len() != after.len()
+            || after
+                .iter()
+                .any(|(k, v)| k.is_empty() || normalize_key(k) != *k || v.is_empty())
+        {
+            return Err(EngineError::InvalidInput("invalid shortcut or expansion"));
+        }
+        let tx = self.connection.transaction()?;
+        for (key, value) in before {
+            if next.get(key) != Some(value)
+                && tx.execute(
+                    "DELETE FROM substitutions WHERE key = ?1 COLLATE NOCASE AND value = ?2",
+                    params![key, value],
+                )? != 1
+            {
+                return Err(stale);
+            }
+        }
+        for (key, value) in after {
+            if self.cache.get(key) != Some(value) {
+                tx.execute(
+                    "INSERT INTO substitutions (key,value) VALUES (?1,?2)",
+                    params![key, value],
+                )?;
+            }
+        }
+        tx.commit()?;
+        self.cache = next;
+        Ok(())
+    }
+
     /// All substitutions sorted by key.
     pub fn all(&self) -> Vec<(String, String)> {
         let mut entries: Vec<(String, String)> = self
@@ -134,6 +180,21 @@ impl SubstitutionStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staged_changes_are_atomic_and_reject_stale_edits() {
+        let mut store = SubstitutionStore::open_in_memory().unwrap();
+        let entries = vec![("btw".to_owned(), "by the way".to_owned())];
+        store.edit(&[], &entries).unwrap();
+        store.reload().unwrap();
+        assert_eq!(store.all(), entries);
+        store.add("abc", "example").unwrap();
+        assert!(store.edit(&entries, &[]).is_err());
+        assert_eq!(store.len(), 2);
+        store.edit(&store.all(), &[]).unwrap();
+        store.reload().unwrap();
+        assert!(store.is_empty());
+    }
 
     #[test]
     fn add_get_remove_in_memory() {

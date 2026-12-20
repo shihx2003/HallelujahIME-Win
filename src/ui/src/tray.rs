@@ -2,14 +2,14 @@
 
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
-use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, HBITMAP};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
-    PostMessageW, SetForegroundWindow, TrackPopupMenuEx, HICON, ICONINFO, MF_CHECKED, MF_SEPARATOR,
-    MF_STRING, MF_UNCHECKED, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_NULL,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, PostMessageW, SetForegroundWindow,
+    TrackPopupMenuEx, HICON, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_NULL,
 };
 
 use crate::UiEvent;
@@ -35,7 +35,7 @@ pub(crate) struct TrayIcon {
 
 impl TrayIcon {
     pub(crate) fn new(hwnd: HWND, tooltip: &str, show_annotations_checked: bool) -> Option<Self> {
-        let hicon = create_verdant_tray_icon();
+        let hicon = app_icon(32);
         if hicon.is_invalid() {
             return None;
         }
@@ -95,23 +95,23 @@ impl TrayIcon {
                 MF_UNCHECKED
             };
 
-            let _ = AppendMenuW(menu, MF_STRING, IDM_SETTINGS, w!("输入法设置…"));
+            let _ = AppendMenuW(menu, MF_STRING, IDM_SETTINGS, w!("Preferences…"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
             let _ = AppendMenuW(
                 menu,
                 MF_STRING | check_flag,
                 IDM_TOGGLE_ANNOTATIONS,
-                w!("显示音标与中文释义"),
+                w!("Show pronunciation and translations"),
             );
             let _ = AppendMenuW(
                 menu,
                 MF_STRING,
                 IDM_RELOAD_SUBSTITUTIONS,
-                w!("重新加载缩写词库"),
+                w!("Reload substitutions"),
             );
-            let _ = AppendMenuW(menu, MF_STRING, IDM_OPEN_DATA_DIR, w!("打开数据文件夹"));
+            let _ = AppendMenuW(menu, MF_STRING, IDM_OPEN_DATA_DIR, w!("Open data folder"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-            let _ = AppendMenuW(menu, MF_STRING, IDM_EXIT, w!("退出 HallelujahIME"));
+            let _ = AppendMenuW(menu, MF_STRING, IDM_EXIT, w!("Exit HallelujahIME"));
 
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
@@ -150,93 +150,26 @@ impl Drop for TrayIcon {
             }
             self.installed = false;
         }
-        if !self.hicon.is_invalid() {
-            // SAFETY: `self.hicon` was created by `CreateIconIndirect` and is owned exclusively here.
-            unsafe {
-                let _ = DestroyIcon(self.hicon);
-            }
-            self.hicon = HICON::default();
-        }
     }
 }
 
-/// Synthesize a crisp 32x32 Verdant emerald rounded-square badge with a white `H` glyph in memory.
-fn create_verdant_tray_icon() -> HICON {
-    const SIZE: usize = 32;
-    const BG_R: u8 = 0x00;
-    const BG_G: u8 = 0xA2;
-    const BG_B: u8 = 0x6B;
-    const RADIUS: f32 = 7.0;
-
-    let mut bgra = vec![0u8; SIZE * SIZE * 4];
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            // Signed distance to rounded box centered at (15.5, 15.5) with half-extent (14.5, 14.5).
-            let dx = (x as f32 - 15.5).abs() - (14.5 - RADIUS);
-            let dy = (y as f32 - 15.5).abs() - (14.5 - RADIUS);
-            let dist = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - RADIUS;
-            let alpha = (0.5 - dist).clamp(0.0, 1.0);
-            if alpha <= 0.0 {
-                continue;
-            }
-
-            // Crisp geometric 'H' glyph.
-            let in_left_bar = (9..=12).contains(&x) && (7..=24).contains(&y);
-            let in_right_bar = (19..=22).contains(&x) && (7..=24).contains(&y);
-            let in_cross_bar = (12..=19).contains(&x) && (14..=17).contains(&y);
-            let is_glyph = in_left_bar || in_right_bar || in_cross_bar;
-
-            let idx = (y * SIZE + x) * 4;
-            let a = (alpha * 255.0).round() as u8;
-            if is_glyph {
-                bgra[idx] = 0xFF;
-                bgra[idx + 1] = 0xFF;
-                bgra[idx + 2] = 0xFF;
-                bgra[idx + 3] = a;
-            } else {
-                bgra[idx] = BG_B;
-                bgra[idx + 1] = BG_G;
-                bgra[idx + 2] = BG_R;
-                bgra[idx + 3] = a;
-            }
-        }
-    }
-
-    let mask_bytes = [0u8; (SIZE / 8) * SIZE];
-    // SAFETY: Creates temporary bitmaps copied into the returned icon by `CreateIconIndirect`.
+/// Explorer, the tray, and the dialog share the application's icon group.
+/// LR_SHARED icons belong to the system and must not be destroyed.
+pub(crate) fn app_icon(size: i32) -> HICON {
+    use windows::Win32::UI::WindowsAndMessaging::{LoadImageW, IMAGE_ICON, LR_SHARED};
     unsafe {
-        let color_bmp: HBITMAP = CreateBitmap(
-            SIZE as i32,
-            SIZE as i32,
-            1,
-            32,
-            Some(bgra.as_ptr() as *const core::ffi::c_void),
-        );
-        if color_bmp.is_invalid() {
-            return HICON::default();
-        }
-        let mask_bmp: HBITMAP = CreateBitmap(
-            SIZE as i32,
-            SIZE as i32,
-            1,
-            1,
-            Some(mask_bytes.as_ptr() as *const core::ffi::c_void),
-        );
-        if mask_bmp.is_invalid() {
-            let _ = DeleteObject(color_bmp);
-            return HICON::default();
-        }
-
-        let icon_info = ICONINFO {
-            fIcon: true.into(),
-            xHotspot: 0,
-            yHotspot: 0,
-            hbmMask: mask_bmp,
-            hbmColor: color_bmp,
-        };
-        let hicon = CreateIconIndirect(&icon_info).unwrap_or_default();
-        let _ = DeleteObject(color_bmp);
-        let _ = DeleteObject(mask_bmp);
-        hicon
+        GetModuleHandleW(None)
+            .and_then(|instance| {
+                LoadImageW(
+                    instance,
+                    windows::core::PCWSTR(100usize as *const u16),
+                    IMAGE_ICON,
+                    size,
+                    size,
+                    LR_SHARED,
+                )
+            })
+            .map(|handle| HICON(handle.0))
+            .unwrap_or_default()
     }
 }

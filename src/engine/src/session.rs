@@ -45,6 +45,9 @@ pub mod vk {
 pub trait CandidateProvider {
     /// Returns the ordered candidate list for `input`.
     fn candidates(&self, input: &str) -> Vec<CandidateItem>;
+    fn configured_candidates(&self, input: &str, _config: SessionConfig) -> Vec<CandidateItem> {
+        self.candidates(input)
+    }
     /// Returns `[IPA]` + Chinese glosses for `word`, if any.
     fn annotation(&self, word: &str) -> Option<WordAnnotation>;
 }
@@ -465,7 +468,7 @@ impl InputSession {
     }
 
     fn refresh_candidates<P: CandidateProvider>(&mut self, provider: &P) {
-        self.candidates = provider.candidates(&self.raw_buffer);
+        self.candidates = provider.configured_candidates(&self.raw_buffer, self.config);
         self.grid.reset(self.candidates.len());
         self.list_page = None;
         self.refresh_annotation(provider);
