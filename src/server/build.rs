@@ -6,6 +6,7 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=../protocol/version.rc");
     println!("cargo:rerun-if-changed=../ui/settings.rc");
+    println!("cargo:rerun-if-changed=../ui/ime.manifest");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("ime.res");
     let target = env::var("TARGET").unwrap();
     let compiler = cc::windows_registry::find_tool(&target, "cl.exe").expect("MSVC required");
@@ -27,7 +28,7 @@ fn main() {
         command.arg(format!("/d{part}_VER={number}"));
     }
     let status = command
-        .args(["/nologo", "/I", "../protocol", "/fo"])
+        .args(["/nologo", "/I", "../protocol", "/I", "../ui", "/fo"])
         .arg(&out)
         .arg("../ui/settings.rc")
         .status()

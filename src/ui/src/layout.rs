@@ -247,10 +247,10 @@ fn list_layout(snapshot: &PanelSnapshot, widths: &[f32], available: f32) -> Pane
                 active: index == active_index,
                 cell_rect: RectF::new(PANEL_PADDING, y, inner, LIST_ROW_HEIGHT),
                 pill_rect: RectF::new(
-                    PANEL_PADDING + LIST_GUTTER,
-                    y + 1.0,
-                    (inner - LIST_GUTTER).max(0.0),
-                    LIST_ROW_HEIGHT - 2.0,
+                    PANEL_PADDING,
+                    y + SELECTION_GAP_Y,
+                    inner,
+                    LIST_ROW_HEIGHT - 2.0 * SELECTION_GAP_Y,
                 ),
                 text_rect: RectF::new(
                     PANEL_PADDING + CELL_PADDING_X,

@@ -2,7 +2,7 @@
 
 > 面向 **Windows 11** 的现代化原生英文智能联想输入法。以开源 [Hallelujah IM](https://github.com/dongyuwei/hallelujahIM)（哈利路亚英文输入法）的离线智能联想引擎与数据资产为蓝本重构，专为英文高频输入与**学术英文论文写作**优化。
 
-> **v0.2.0 本地测试版** · Windows 11 · 右键托盘图标，选择「输入法设置」。
+> **v0.2.1 本地测试版** · Windows 11 · 右键托盘图标，选择「输入法设置」，选中布局后点击「保存」。
 
 ## 候选窗口和输入偏好
 
@@ -21,7 +21,7 @@
 
 - **类中文输入法体验**：输入英文前缀即时出候选词，支持数字键 / 空格 / 回车选词上屏、单行 / 展开多行网格（5~9 列、最多 5 行）及底部 `[IPA]` 音标 + 中文释义独立行。
 - **纯离线英文智能引擎**：140k 词条常驻内存前缀索引（热路径 `< 0.05 ms`）、离线 SymSpell + Damerau-Levenshtein 拼写纠错、原生 Rust 版 `phonex` 模糊音纠错、`cedict_pinyin` 拼音反查英文、Text-Expander 缩写扩展及后续学术词库扩展。
-- **Windows 11 原生 UI**：基于 Rust + `windows` crate + Direct2D 1.1 / DirectWrite (`PerMonitorV2`) + Win11 DWM 圆角，提供高对比度竖排列表和 `Verdant` 横排网格。
+- **Windows 11 原生 UI**：基于 Rust + `windows` crate + Direct2D 1.1 / DirectWrite (`PerMonitorV2`) + Win11 DWM 圆角，竖排列表和横排网格使用统一的 `Verdant` 浅绿选中样式。
 - **薄壳稳定架构（Route A）**：C++20 极薄 TSF COM DLL（`HallelujahTsf64.dll` / `HallelujahTsf32.dll`，`/MT` 静态 CRT）与单一 Rust 后端进程 `HallelujahIME.exe` 通过二进制长度前缀 Named Pipe 通信（兼容 UWP / AppContainer 沙箱，超时 15~20ms 自动 Fail-Open 透传，绝不拖垮宿主）。
 - **便携单目录生命周期**：解压即用，支持 `--register` / `--unregister`（自动设置 `ALL APPLICATION PACKAGES (RX)` ACL），不强制开机自启，托盘手动启停。
 

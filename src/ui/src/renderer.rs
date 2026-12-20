@@ -101,9 +101,6 @@ fn style_chinese(layout: &IDWriteTextLayout, text: &str, size: f32) -> WinResult
 }
 
 struct CachedBrushes {
-    list_digit: ID2D1SolidColorBrush,
-    list_selection: ID2D1SolidColorBrush,
-    list_active: ID2D1SolidColorBrush,
     border: ID2D1SolidColorBrush,
     word: ID2D1SolidColorBrush,
     word_active: ID2D1SolidColorBrush,
@@ -120,9 +117,6 @@ impl CachedBrushes {
         // SAFETY: `rt` is a valid live render target on the UI thread.
         unsafe {
             Ok(Self {
-                list_digit: rt.CreateSolidColorBrush(&rgb_to_colorf(0x2855C5, 1.0), None)?,
-                list_selection: rt.CreateSolidColorBrush(&rgb_to_colorf(0x111419, 1.0), None)?,
-                list_active: rt.CreateSolidColorBrush(&rgb_to_colorf(0xffffff, 1.0), None)?,
                 border: rt.CreateSolidColorBrush(&rgb_to_colorf(theme.border, 1.0), None)?,
                 word: rt.CreateSolidColorBrush(&rgb_to_colorf(theme.word, 1.0), None)?,
                 word_active: rt
@@ -634,11 +628,7 @@ impl Renderer {
         };
         let layout = &self.scene.layout;
         let vertical = self.scene.vertical;
-        let pill_radius = if vertical {
-            3.0
-        } else {
-            (self.theme.corner_radius - 2.0).max(0.0)
-        };
+        let pill_radius = (self.theme.corner_radius - 2.0).max(0.0);
         let bg_color = rgb_to_colorf(self.theme.background, 1.0);
 
         // SAFETY: All Direct2D/DirectWrite objects belong to this UI thread and remain alive.
@@ -674,9 +664,7 @@ impl Renderer {
                         radiusX: pill_radius,
                         radiusY: pill_radius,
                     };
-                    let fill_brush = if vertical && cell.active {
-                        &brushes.list_selection
-                    } else if cell.active {
+                    let fill_brush = if cell.active {
                         &brushes.pill
                     } else {
                         &brushes.pill_hover
@@ -685,9 +673,7 @@ impl Renderer {
                 }
 
                 if let Some(ref digit_layout) = visual.digit_layout {
-                    let num_brush = if vertical {
-                        &brushes.list_digit
-                    } else if cell.active {
+                    let num_brush = if cell.active {
                         &brushes.number_active
                     } else {
                         &brushes.number
@@ -699,9 +685,7 @@ impl Renderer {
                     rt.DrawTextLayout(origin, digit_layout, num_brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 }
 
-                let word_brush = if vertical && cell.active {
-                    &brushes.list_active
-                } else if cell.active {
+                let word_brush = if cell.active {
                     &brushes.word_active
                 } else {
                     &brushes.word

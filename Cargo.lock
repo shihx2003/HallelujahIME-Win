@@ -76,7 +76,7 @@ dependencies = [
 
 [[package]]
 name = "hallelujah-engine"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "hallelujah-protocol",
  "rusqlite",
@@ -85,11 +85,11 @@ dependencies = [
 
 [[package]]
 name = "hallelujah-protocol"
-version = "0.2.0"
+version = "0.2.1"
 
 [[package]]
 name = "hallelujah-server"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "cc",
  "hallelujah-engine",
@@ -100,7 +100,7 @@ dependencies = [
 
 [[package]]
 name = "hallelujah-ui"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "hallelujah-protocol",
  "windows",
