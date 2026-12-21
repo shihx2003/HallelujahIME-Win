@@ -217,7 +217,7 @@ function Publish-Release {
     }
     $label = "HallelujahIME-Win-v$version"
     Set-Content -LiteralPath (Join-Path $DistDir "VERSION.txt") -Value $label -Encoding ASCII
-    # Explicit allowlist organized into scripts/, data/, dll/, exe/.
+    # Explicit allowlist: unzip-and-run portable root with data/ and scripts/.
     # Never archive a developer's personal settings.ini, substitutions.sqlite3, logs, or .old DLL backups.
     $entries = @(
         @{ Source = "README.md"; Entry = "$label/README.md" },
@@ -227,9 +227,9 @@ function Publish-Release {
         @{ Source = "scripts/unregister_dev.ps1"; Entry = "$label/scripts/unregister_dev.ps1" },
         @{ Source = "dist/assets/phonex_encoded_words.json"; Entry = "$label/data/phonex_encoded_words.json" },
         @{ Source = "dist/assets/words_with_frequency_and_translation_and_ipa.sqlite3"; Entry = "$label/data/words_with_frequency_and_translation_and_ipa.sqlite3" },
-        @{ Source = "dist/HallelujahTsf64.dll"; Entry = "$label/dll/HallelujahTsf64.dll" },
-        @{ Source = "dist/HallelujahTsf32.dll"; Entry = "$label/dll/HallelujahTsf32.dll" },
-        @{ Source = "dist/HallelujahIME.exe"; Entry = "$label/exe/HallelujahIME.exe" }
+        @{ Source = "dist/HallelujahIME.exe"; Entry = "$label/HallelujahIME.exe" },
+        @{ Source = "dist/HallelujahTsf64.dll"; Entry = "$label/HallelujahTsf64.dll" },
+        @{ Source = "dist/HallelujahTsf32.dll"; Entry = "$label/HallelujahTsf32.dll" }
     )
     $aliasesPath = Join-Path $DistDir "assets/pinyin_aliases.tsv"
     if (Test-Path -LiteralPath $aliasesPath -PathType Leaf) {
@@ -245,7 +245,17 @@ function Publish-Release {
                 $archive, (Join-Path $RepoRoot $item.Source), $item.Entry)
         }
     } finally { $archive.Dispose() }
-    Move-Item -LiteralPath $temp -Destination $zip -Force
+    try {
+        if (Test-Path -LiteralPath $zip -PathType Leaf) {
+            Remove-Item -LiteralPath $zip -Force
+        }
+        Move-Item -LiteralPath $temp -Destination $zip -Force
+    } catch {
+        if (Test-Path -LiteralPath $temp -PathType Leaf) {
+            Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue
+        }
+        throw
+    }
     Write-Host "[OK] Packaged $zip"
 }
 

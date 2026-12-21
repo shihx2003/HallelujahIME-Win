@@ -154,6 +154,36 @@ mod tests {
     }
 
     #[test]
+    fn resolves_release_flat_root_layout_with_data_and_scripts() {
+        let tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("server-test-tmp")
+            .join(format!("paths-flat-release-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let data_dir = tmp.join("data");
+        let scripts_dir = tmp.join("scripts");
+        std::fs::create_dir_all(&data_dir).expect("create data");
+        std::fs::create_dir_all(&scripts_dir).expect("create scripts");
+        std::fs::write(data_dir.join(DICTIONARY_FILE), b"").expect("create fake dict");
+        std::fs::write(scripts_dir.join("register_dev.ps1"), b"").expect("create fake script");
+
+        let paths = AppPaths::resolve_from_exe_dir(&tmp);
+        assert_eq!(paths.exe_dir, tmp);
+        assert_eq!(paths.assets_dir, data_dir);
+        assert_eq!(paths.data_dir, data_dir);
+        assert_eq!(paths.logs_dir, data_dir.join("logs"));
+        assert_eq!(paths.substitutions_db, data_dir.join(SUBSTITUTIONS_FILE));
+        assert_eq!(
+            paths.script_path("register_dev.ps1"),
+            Some(scripts_dir.join("register_dev.ps1"))
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn resolves_release_package_layout_with_exe_dll_data_scripts() {
         let tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")

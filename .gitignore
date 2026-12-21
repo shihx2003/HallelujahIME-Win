@@ -45,6 +45,9 @@ __pycache__/
 .venv/
 venv/
 
+# Local developer docs & internal tracking (keep out of public repo)
+docs/
+
 # Runtime user data, personal dictionaries & debug logs
 data/
 logs/
