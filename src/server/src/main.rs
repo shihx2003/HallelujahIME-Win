@@ -15,7 +15,9 @@ use hallelujah_server::{
     AppPaths, DiagLogger, NoopUiSink, PipeServerLoop, ServerDispatcher, SingleInstanceGuard,
     UiSink, DEBUG_FLAG_FILE, TSF_DEBUG_FLAG_FILE,
 };
-use hallelujah_ui::{start_ui_thread, Theme, UiConfig, UiEvent, UiHandle, DEFAULT_SKIN};
+use hallelujah_ui::{
+    start_ui_thread, Preferences, SaveOutcome, Theme, UiConfig, UiEvent, UiHandle, DEFAULT_SKIN,
+};
 
 #[derive(Debug, Default)]
 struct CliOptions {
@@ -197,6 +199,85 @@ fn run_dev_script(paths: &AppPaths, script_name: &str) -> ExitCode {
             eprintln!("Failed to launch powershell.exe for {script_name}: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+struct SettingsPersistence<'a, U: UiSink> {
+    engine: &'a Engine,
+    dispatcher: &'a ServerDispatcher<U>,
+    settings_path: &'a std::path::Path,
+    logger: Option<&'a DiagLogger>,
+}
+
+impl<U: UiSink> SettingsPersistence<'_, U> {
+    fn save(
+        &self,
+        persisted_preferences: &mut hallelujah_protocol::SessionConfig,
+        updated: Preferences,
+        original: &[(String, String)],
+        mut set_annotations_checked: impl FnMut(bool),
+    ) -> SaveOutcome {
+        if original != updated.substitutions.as_slice() {
+            if let Err(err) = self
+                .engine
+                .edit_substitutions(original, &updated.substitutions)
+            {
+                if let Some(log) = self.logger {
+                    log.log("settings", &format!("edit_substitutions failed err={err}"));
+                }
+                return SaveOutcome::SubstitutionsFailed {
+                    message: "Could not save substitutions. Reload or check write access."
+                        .to_owned(),
+                };
+            }
+        }
+
+        let config = updated.config;
+        self.dispatcher.configure(config);
+        set_annotations_checked(config.show_annotation);
+
+        match settings::save(self.settings_path, config) {
+            Ok(()) => {
+                *persisted_preferences = config;
+                SaveOutcome::Saved {
+                    preferences: updated,
+                }
+            }
+            Err(err) => {
+                if let Some(log) = self.logger {
+                    log.log("settings", &format!("settings::save failed err={err}"));
+                }
+                SaveOutcome::IniFailed {
+                    message: "Applied for this session only. Check write access to settings.ini."
+                        .to_owned(),
+                    saved_substitutions: updated.substitutions,
+                }
+            }
+        }
+    }
+
+    fn flush_dirty(
+        &self,
+        persisted_preferences: &mut hallelujah_protocol::SessionConfig,
+    ) -> std::io::Result<()> {
+        let current = self.dispatcher.preferences();
+        if current != *persisted_preferences {
+            match settings::save(self.settings_path, current) {
+                Ok(()) => {
+                    *persisted_preferences = current;
+                }
+                Err(err) => {
+                    if let Some(log) = self.logger {
+                        log.log(
+                            "settings",
+                            &format!("flush settings::save failed err={err}"),
+                        );
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -459,10 +540,16 @@ fn main() -> ExitCode {
         );
     }
 
+    let persistence = SettingsPersistence {
+        engine: engine.as_ref(),
+        dispatcher: dispatcher.as_ref(),
+        settings_path: &settings_path,
+        logger: logger.as_deref(),
+    };
+    let mut failed_auto_persist = None;
     while !shutdown.load(Ordering::Acquire) {
-        let mut save_requested = false;
         match ui_events.recv_timeout(Duration::from_millis(100)) {
-            Ok(UiEvent::TraySettings) => ui_handle.show_settings(hallelujah_ui::Preferences {
+            Ok(UiEvent::TraySettings) => ui_handle.show_settings(Preferences {
                 config: dispatcher.preferences(),
                 substitutions: engine.substitutions(),
             }),
@@ -470,18 +557,17 @@ fn main() -> ExitCode {
                 preferences: updated,
                 original,
             }) => {
-                if original != updated.substitutions
-                    && engine
-                        .edit_substitutions(&original, &updated.substitutions)
-                        .is_err()
-                {
-                    ui_handle.settings_error("Changes were not saved. Reload substitutions and check write access to the data folder.");
-                    continue;
-                }
                 let config = updated.config;
-                dispatcher.configure(config);
-                ui_handle.set_show_annotations_checked(config.show_annotation);
-                save_requested = true;
+                let outcome = persistence.save(&mut preferences, updated, &original, |checked| {
+                    ui_handle.set_show_annotations_checked(checked)
+                });
+                match &outcome {
+                    SaveOutcome::Saved { .. } => failed_auto_persist = None,
+                    SaveOutcome::IniFailed { .. } => failed_auto_persist = Some(config),
+                    SaveOutcome::SubstitutionsFailed { .. } => {}
+                }
+                ui_handle.settings_save_result(outcome);
+                continue;
             }
             Ok(UiEvent::TrayToggleAnnotations) => {
                 let enabled = dispatcher.toggle_annotations();
@@ -516,6 +602,7 @@ fn main() -> ExitCode {
                 if let Some(log) = &logger {
                     log.log("tray", "Exit");
                 }
+                let _ = persistence.flush_dirty(&mut preferences);
                 shutdown.store(true, Ordering::Release);
                 break;
             }
@@ -536,16 +623,21 @@ fn main() -> ExitCode {
                 if let Some(log) = &logger {
                     log.log("tray", "UiEventChannelDisconnected");
                 }
+                let _ = persistence.flush_dirty(&mut preferences);
                 shutdown.store(true, Ordering::Release);
                 break;
             }
         }
         // Persist on the server event loop, never inside the pipe key handler.
         let current = dispatcher.preferences();
-        if current != preferences || save_requested {
-            preferences = current;
-            if settings::save(&settings_path, current).is_err() {
-                ui_handle.settings_error("Preferences applied for this session only. Check write access to data/settings.ini.");
+        if current != preferences && failed_auto_persist != Some(current) {
+            if persistence.flush_dirty(&mut preferences).is_ok() {
+                failed_auto_persist = None;
+            } else {
+                failed_auto_persist = Some(current);
+                ui_handle.settings_error(
+                    "Preferences applied for this session only. Check write access to data/settings.ini.",
+                );
             }
         }
     }
@@ -568,6 +660,208 @@ fn main() -> ExitCode {
     }
 
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod save_flow_tests {
+    use super::*;
+    use hallelujah_engine::{PrefixIndex, SubstitutionStore};
+    use hallelujah_protocol::SessionConfig;
+    use std::path::{Path, PathBuf};
+
+    fn test_dir(label: &str) -> PathBuf {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("server-test-tmp")
+            .join(format!("save-flow-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn test_engine() -> Arc<Engine> {
+        let index = PrefixIndex::from_entries([("algorithm", 100u64)]);
+        let subs = SubstitutionStore::open_in_memory().unwrap();
+        Arc::new(Engine::from_parts(index, None, subs, None))
+    }
+
+    #[test]
+    fn save_flow_saved_substitutions_failed_and_ini_failed_retry() {
+        let dir = test_dir("outcomes");
+        let settings_path = dir.join("settings.ini");
+        let engine = test_engine();
+        let dispatcher = ServerDispatcher::new(Arc::clone(&engine), NoopUiSink, None, true);
+        let initial = SessionConfig {
+            vertical: true,
+            ..Default::default()
+        };
+        dispatcher.configure(initial);
+        let mut persisted = initial;
+        let mut checked_updates = Vec::new();
+
+        // 1. Saved outcome persists INI, updates substitutions, config, tray checkmark, and cache.
+        let subs_v1 = vec![("btw".to_owned(), "by the way".to_owned())];
+        let cfg_v1 = SessionConfig {
+            vertical: false,
+            grid_columns: 8,
+            show_annotation: false,
+            highlight_completion: false,
+            commit_word_with_space: false,
+            pinyin: false,
+            raw_position: 3,
+        };
+        let persistence = SettingsPersistence {
+            engine: &engine,
+            dispatcher: &dispatcher,
+            settings_path: &settings_path,
+            logger: None,
+        };
+        let outcome = persistence.save(
+            &mut persisted,
+            Preferences {
+                config: cfg_v1,
+                substitutions: subs_v1.clone(),
+            },
+            &[],
+            |checked| checked_updates.push(checked),
+        );
+        assert_eq!(
+            outcome,
+            SaveOutcome::Saved {
+                preferences: Preferences {
+                    config: cfg_v1,
+                    substitutions: subs_v1.clone(),
+                }
+            }
+        );
+        assert_eq!(persisted, cfg_v1);
+        assert_eq!(dispatcher.preferences(), cfg_v1);
+        assert_eq!(settings::load(&settings_path), cfg_v1);
+        assert_eq!(engine.substitutions(), subs_v1);
+        assert_eq!(checked_updates, vec![false]);
+
+        // 2. SubstitutionsFailed (stale snapshot) leaves config, tray, and settings.ini untouched.
+        let cfg_bad = SessionConfig {
+            vertical: true,
+            show_annotation: true,
+            ..cfg_v1
+        };
+        let outcome = persistence.save(
+            &mut persisted,
+            Preferences {
+                config: cfg_bad,
+                substitutions: vec![("yem".to_owned(), "you expand me".to_owned())],
+            },
+            &[], // stale: engine already has `btw`
+            |checked| checked_updates.push(checked),
+        );
+        assert!(matches!(outcome, SaveOutcome::SubstitutionsFailed { .. }));
+        assert_eq!(persisted, cfg_v1);
+        assert_eq!(dispatcher.preferences(), cfg_v1);
+        assert_eq!(settings::load(&settings_path), cfg_v1);
+        assert_eq!(engine.substitutions(), subs_v1);
+        assert_eq!(checked_updates, vec![false]);
+
+        // 3. IniFailed commits substitutions and live config, does NOT falsely update `persisted`,
+        //    and retry with `saved_substitutions` succeeds cleanly.
+        let blocked_dir = dir.join("blocked-dir");
+        std::fs::create_dir_all(&blocked_dir).unwrap();
+        let blocked_persistence = SettingsPersistence {
+            engine: &engine,
+            dispatcher: &dispatcher,
+            settings_path: &blocked_dir, // directory path forces fs::rename error
+            logger: None,
+        };
+        let subs_v2 = vec![
+            ("btw".to_owned(), "by the way".to_owned()),
+            ("yem".to_owned(), "you expand me".to_owned()),
+        ];
+        let cfg_v2 = SessionConfig {
+            vertical: true,
+            grid_columns: 6,
+            show_annotation: true,
+            ..cfg_v1
+        };
+        let outcome = blocked_persistence.save(
+            &mut persisted,
+            Preferences {
+                config: cfg_v2,
+                substitutions: subs_v2.clone(),
+            },
+            &subs_v1,
+            |checked| checked_updates.push(checked),
+        );
+        assert!(matches!(
+            outcome,
+            SaveOutcome::IniFailed {
+                ref saved_substitutions,
+                ..
+            } if saved_substitutions == &subs_v2
+        ));
+        assert_eq!(engine.substitutions(), subs_v2);
+        assert_eq!(dispatcher.preferences(), cfg_v2);
+        assert_eq!(checked_updates, vec![false, true]);
+        assert_eq!(
+            persisted, cfg_v1,
+            "persisted cache must remain old on IniFailed"
+        );
+
+        // Retry with writable path and `original = saved_substitutions`.
+        let retry_outcome = persistence.save(
+            &mut persisted,
+            Preferences {
+                config: cfg_v2,
+                substitutions: subs_v2.clone(),
+            },
+            &subs_v2,
+            |checked| checked_updates.push(checked),
+        );
+        assert_eq!(
+            retry_outcome,
+            SaveOutcome::Saved {
+                preferences: Preferences {
+                    config: cfg_v2,
+                    substitutions: subs_v2,
+                }
+            }
+        );
+        assert_eq!(persisted, cfg_v2);
+        assert_eq!(settings::load(&settings_path), cfg_v2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flush_dirty_preferences_persists_pending_toggle_on_exit() {
+        let dir = test_dir("exit-flush");
+        let settings_path = dir.join("settings.ini");
+        let engine = test_engine();
+        let dispatcher = ServerDispatcher::new(Arc::clone(&engine), NoopUiSink, None, true);
+        let initial = SessionConfig {
+            vertical: true,
+            show_annotation: true,
+            ..Default::default()
+        };
+        dispatcher.configure(initial);
+        let mut persisted = initial;
+        settings::save(&settings_path, initial).unwrap();
+
+        let persistence = SettingsPersistence {
+            engine: &engine,
+            dispatcher: &dispatcher,
+            settings_path: &settings_path,
+            logger: None,
+        };
+        assert!(!dispatcher.toggle_annotations());
+        assert_ne!(dispatcher.preferences(), persisted);
+        persistence.flush_dirty(&mut persisted).unwrap();
+        assert!(!persisted.show_annotation);
+        assert!(!settings::load(&settings_path).show_annotation);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(all(windows, test))]

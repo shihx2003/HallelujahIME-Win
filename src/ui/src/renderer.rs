@@ -7,11 +7,12 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_OPTIONS, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
-    D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
+    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1RenderTarget,
+    ID2D1SolidColorBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_OPTIONS,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
+    D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteInlineObject, IDWriteTextFormat, IDWriteTextLayout,
@@ -78,9 +79,14 @@ fn completion_range(word: &str, prefix: &str) -> Option<DWRITE_TEXT_RANGE> {
 
 // Assign Chinese glyphs explicitly instead of relying on the host locale's fallback.
 // DirectWrite positions are UTF-16 units, including supplementary characters.
-fn style_chinese(layout: &IDWriteTextLayout, text: &str, size: f32) -> WinResult<()> {
+fn style_chinese_range(
+    layout: &IDWriteTextLayout,
+    text: &str,
+    offset_utf16: u32,
+    size: f32,
+) -> WinResult<()> {
     let mut start = None;
-    let mut pos = 0u32;
+    let mut pos = offset_utf16;
     for ch in text.chars().chain(std::iter::once('\0')) {
         if matches!(ch as u32, 0x3000..=0x303f|0x3400..=0x9fff|0xf900..=0xfaff|0xff01..=0xff60|0x20000..=0x323af)
         {
@@ -100,6 +106,10 @@ fn style_chinese(layout: &IDWriteTextLayout, text: &str, size: f32) -> WinResult
     Ok(())
 }
 
+fn style_chinese(layout: &IDWriteTextLayout, text: &str, size: f32) -> WinResult<()> {
+    style_chinese_range(layout, text, 0, size)
+}
+
 struct CachedBrushes {
     border: ID2D1SolidColorBrush,
     word: ID2D1SolidColorBrush,
@@ -112,7 +122,7 @@ struct CachedBrushes {
 }
 
 impl CachedBrushes {
-    fn create(rt: &ID2D1HwndRenderTarget, theme: &Theme) -> WinResult<Self> {
+    fn create(rt: &ID2D1RenderTarget, theme: &Theme) -> WinResult<Self> {
         let hover_hex = lerp_rgb(theme.background, theme.pill, 0.55);
         // SAFETY: `rt` is a valid live render target on the UI thread.
         unsafe {
@@ -132,54 +142,39 @@ impl CachedBrushes {
     }
 }
 
-struct CachedCellVisual {
-    word_layout: IDWriteTextLayout,
-    digit_layout: Option<IDWriteTextLayout>,
+pub(crate) struct CachedCellVisual {
+    pub(crate) word_layout: IDWriteTextLayout,
+    pub(crate) digit_layout: Option<IDWriteTextLayout>,
 }
 
 #[derive(Default)]
-struct CachedScene {
-    vertical: bool,
-    layout: PanelLayout,
-    cells: Vec<CachedCellVisual>,
-    footer_layout: Option<IDWriteTextLayout>,
+pub(crate) struct CachedScene {
+    pub(crate) vertical: bool,
+    pub(crate) layout: PanelLayout,
+    pub(crate) cells: Vec<CachedCellVisual>,
+    pub(crate) footer_layout: Option<IDWriteTextLayout>,
 }
 
-/// Owns Direct2D/DirectWrite factories, cached text formats, cached theme brushes,
-/// and the pre-shaped text layouts for the currently displayed candidate snapshot.
-pub(crate) struct Renderer {
-    hwnd: HWND,
-    d2d_factory: ID2D1Factory,
+struct SharedFormats {
     dwrite_factory: IDWriteFactory,
     word_fmt: IDWriteTextFormat,
     word_trim_sign: IDWriteInlineObject,
     number_fmt: IDWriteTextFormat,
     detail_fmt: IDWriteTextFormat,
     number_gutter_dip: f32,
-    theme: Theme,
-    dpi: u32,
-    draw_fallback_border: bool,
-    rt: Option<ID2D1HwndRenderTarget>,
-    brushes: Option<CachedBrushes>,
-    scene: CachedScene,
 }
 
-impl Renderer {
-    pub(crate) fn new(
-        hwnd: HWND,
-        theme: Theme,
-        dpi: u32,
-        draw_fallback_border: bool,
-    ) -> WinResult<Self> {
-        let dpi = dpi.max(72);
-        // SAFETY: Direct2D/DirectWrite factories are single-thread/shared safe COM objects.
-        unsafe {
-            let d2d_factory: ID2D1Factory = D2D1CreateFactory(
-                D2D1_FACTORY_TYPE_SINGLE_THREADED,
-                Some(&D2D1_FACTORY_OPTIONS::default()),
-            )?;
-            let dwrite_factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+struct DrawOptions {
+    origin: D2D_POINT_2F,
+    hovered_index: Option<usize>,
+    draw_border: bool,
+    clear_target: bool,
+}
 
+impl SharedFormats {
+    fn new(dwrite_factory: IDWriteFactory) -> WinResult<Self> {
+        // SAFETY: DirectWrite factory is a valid shared COM object on the UI thread.
+        unsafe {
             let word_fmt = dwrite_factory.CreateTextFormat(
                 w!("Segoe UI"),
                 None,
@@ -235,76 +230,25 @@ impl Renderer {
             let number_gutter_dip = metrics.widthIncludingTrailingWhitespace + NUMBER_GAP_DIP;
 
             Ok(Self {
-                hwnd,
-                d2d_factory,
                 dwrite_factory,
                 word_fmt,
                 word_trim_sign,
                 number_fmt,
                 detail_fmt,
                 number_gutter_dip,
-                theme,
-                dpi,
-                draw_fallback_border,
-                rt: None,
-                brushes: None,
-                scene: CachedScene::default(),
             })
         }
     }
 
-    pub(crate) fn layout(&self) -> &PanelLayout {
-        &self.scene.layout
-    }
-
-    pub(crate) fn theme(&self) -> Theme {
-        self.theme
-    }
-
-    pub(crate) fn set_fallback_border(&mut self, enabled: bool) {
-        self.draw_fallback_border = enabled;
-    }
-
-    pub(crate) fn set_theme(&mut self, theme: Theme) {
-        if self.theme == theme {
-            return;
-        }
-        self.theme = theme;
-        if let Some(rt) = &self.rt {
-            self.brushes = CachedBrushes::create(rt, &self.theme).ok();
-        }
-    }
-
-    pub(crate) fn set_dpi(&mut self, dpi: u32) {
-        let clamped = dpi.max(72);
-        if self.dpi == clamped {
-            return;
-        }
-        self.dpi = clamped;
-        if let Some(rt) = &self.rt {
-            // SAFETY: Valid render target on UI thread.
-            unsafe {
-                rt.SetDpi(self.dpi as f32, self.dpi as f32);
-            }
-        }
-    }
-
-    pub(crate) fn clear_scene(&mut self) {
-        self.scene = CachedScene::default();
-    }
-
-    /// Measure visible candidates and annotation, rebuild cached DirectWrite text layouts,
-    /// and store the computed [`PanelLayout`].
-    pub(crate) fn rebuild_layout(
-        &mut self,
+    fn build_scene(
+        &self,
         snapshot: &PanelSnapshot,
         show_annotations: bool,
         max_work_width_dip: f32,
-    ) -> WinResult<&PanelLayout> {
+    ) -> WinResult<CachedScene> {
         let count = snapshot.candidates.len();
         if count == 0 {
-            self.scene = CachedScene::default();
-            return Ok(&self.scene.layout);
+            return Ok(CachedScene::default());
         }
 
         let columns = crate::layout::clamp_grid_columns(snapshot.grid_columns);
@@ -332,6 +276,11 @@ impl Renderer {
         } else {
             self.number_gutter_dip
         };
+        let row_height = if snapshot.vertical {
+            crate::layout::LIST_ROW_HEIGHT
+        } else {
+            crate::layout::ROW_HEIGHT
+        };
 
         // Measure only the visible window; keep Vec parallel to `snapshot.candidates`.
         let mut cell_content_widths = vec![0.0_f32; count];
@@ -348,6 +297,8 @@ impl Renderer {
                 .skip(first_index)
             {
                 let mut line = item.word.clone();
+                let mut detail_start_utf16: Option<u32> = None;
+                let mut detail_text = String::new();
                 if snapshot.vertical {
                     let annotation = snapshot
                         .page_annotations
@@ -355,7 +306,9 @@ impl Renderer {
                         .and_then(Option::as_ref);
                     if let Some(detail) = format_annotation(annotation, show_annotations) {
                         line.push_str("  ");
-                        line.push_str(&detail.replace(['\r', '\n'], " "));
+                        detail_start_utf16 = Some(line.encode_utf16().count() as u32);
+                        detail_text = detail.replace(['\r', '\n'], " ");
+                        line.push_str(&detail_text);
                     }
                 }
                 let utf16 = to_utf16(&line);
@@ -363,7 +316,7 @@ impl Renderer {
                     &utf16,
                     &self.word_fmt,
                     2048.0,
-                    crate::layout::ROW_HEIGHT,
+                    row_height,
                 )?;
                 if snapshot.vertical {
                     let word_len = item.word.encode_utf16().count() as u32;
@@ -374,8 +327,25 @@ impl Renderer {
                             length: word_len,
                         },
                     )?;
+                    // Preserve 17.0 size for main Chinese candidate words.
+                    style_chinese_range(&text_layout, &item.word, 0, 17.0)?;
+                    // Apply 14.5 styling strictly to the annotation/gloss suffix.
+                    if let Some(detail_start) = detail_start_utf16 {
+                        let detail_len = detail_text.encode_utf16().count() as u32;
+                        if detail_len > 0 {
+                            text_layout.SetFontSize(
+                                14.5,
+                                DWRITE_TEXT_RANGE {
+                                    startPosition: detail_start,
+                                    length: detail_len,
+                                },
+                            )?;
+                            style_chinese_range(&text_layout, &detail_text, detail_start, 14.5)?;
+                        }
+                    }
+                } else {
+                    style_chinese_range(&text_layout, &line, 0, 14.5)?;
                 }
-                style_chinese(&text_layout, &line, 14.5)?;
                 if let Some(range) = completion_range(&item.word, &snapshot.typed_prefix) {
                     text_layout.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range)?;
                 }
@@ -525,12 +495,298 @@ impl Renderer {
             });
         }
 
-        self.scene = CachedScene {
+        Ok(CachedScene {
             vertical: snapshot.vertical,
             layout,
             cells: cached_cells,
             footer_layout,
-        };
+        })
+    }
+
+    fn draw_scene(
+        &self,
+        rt: &ID2D1RenderTarget,
+        brushes: &CachedBrushes,
+        theme: &Theme,
+        scene: &CachedScene,
+        opts: DrawOptions,
+    ) {
+        let origin = opts.origin;
+        let hovered_index = opts.hovered_index;
+        let draw_border = opts.draw_border;
+        let layout = &scene.layout;
+        let vertical = scene.vertical;
+        let pill_radius = (theme.corner_radius - 2.0).max(0.0);
+        let bg_color = rgb_to_colorf(theme.background, 1.0);
+
+        // SAFETY: All Direct2D/DirectWrite objects belong to this UI thread and remain alive.
+        unsafe {
+            if opts.clear_target {
+                rt.Clear(Some(&bg_color));
+            } else if layout.width > 0.0 && layout.height > 0.0 {
+                let bg_brush = rt.CreateSolidColorBrush(&bg_color, None);
+                if let Ok(bg_brush) = bg_brush {
+                    let rrect = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: origin.x,
+                            top: origin.y,
+                            right: origin.x + layout.width,
+                            bottom: origin.y + layout.height,
+                        },
+                        radiusX: theme.corner_radius,
+                        radiusY: theme.corner_radius,
+                    };
+                    rt.FillRoundedRectangle(&rrect, &bg_brush);
+                }
+            }
+
+            if draw_border && layout.width > 1.0 && layout.height > 1.0 {
+                let border_rect = D2D_RECT_F {
+                    left: origin.x + 0.5,
+                    top: origin.y + 0.5,
+                    right: origin.x + layout.width - 0.5,
+                    bottom: origin.y + layout.height - 0.5,
+                };
+                let rrect = D2D1_ROUNDED_RECT {
+                    rect: border_rect,
+                    radiusX: theme.corner_radius,
+                    radiusY: theme.corner_radius,
+                };
+                rt.DrawRoundedRectangle(&rrect, &brushes.border, 1.0, None);
+            }
+
+            for (cell, visual) in layout.cells.iter().zip(scene.cells.iter()) {
+                let is_hovered = !cell.active && hovered_index == Some(cell.index);
+                if cell.active || is_hovered {
+                    let pill_rrect = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: origin.x + cell.pill_rect.x,
+                            top: origin.y + cell.pill_rect.y,
+                            right: origin.x + cell.pill_rect.right(),
+                            bottom: origin.y + cell.pill_rect.bottom(),
+                        },
+                        radiusX: pill_radius,
+                        radiusY: pill_radius,
+                    };
+                    let fill_brush = if cell.active {
+                        &brushes.pill
+                    } else {
+                        &brushes.pill_hover
+                    };
+                    rt.FillRoundedRectangle(&pill_rrect, fill_brush);
+                }
+
+                if let Some(ref digit_layout) = visual.digit_layout {
+                    let num_brush = if cell.active {
+                        &brushes.number_active
+                    } else {
+                        &brushes.number
+                    };
+                    let pt = D2D_POINT_2F {
+                        x: origin.x + cell.text_rect.x,
+                        y: origin.y + cell.text_rect.y + 0.5,
+                    };
+                    rt.DrawTextLayout(pt, digit_layout, num_brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                }
+
+                let word_brush = if cell.active {
+                    &brushes.word_active
+                } else {
+                    &brushes.word
+                };
+                let word_origin = D2D_POINT_2F {
+                    x: origin.x
+                        + cell.text_rect.x
+                        + if vertical {
+                            crate::layout::LIST_GUTTER
+                        } else {
+                            self.number_gutter_dip
+                        },
+                    y: origin.y + cell.text_rect.y,
+                };
+                rt.DrawTextLayout(
+                    word_origin,
+                    &visual.word_layout,
+                    word_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
+            }
+
+            if let Some(div_y) = layout.divider_y {
+                let p0 = D2D_POINT_2F {
+                    x: origin.x + FOOTER_PADDING_X,
+                    y: origin.y + div_y + 0.5,
+                };
+                let p1 = D2D_POINT_2F {
+                    x: origin.x + (layout.width - FOOTER_PADDING_X).max(FOOTER_PADDING_X),
+                    y: origin.y + div_y + 0.5,
+                };
+                rt.DrawLine(p0, p1, &brushes.border, 1.0, None);
+            }
+
+            if let (Some(text_rect), Some(ref footer_layout)) =
+                (layout.footer_text_rect, &scene.footer_layout)
+            {
+                let pt = D2D_POINT_2F {
+                    x: origin.x + text_rect.x,
+                    y: origin.y + text_rect.y,
+                };
+                rt.DrawTextLayout(
+                    pt,
+                    footer_layout,
+                    &brushes.annotation,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
+            }
+        }
+    }
+}
+
+/// Reusable live candidate panel renderer for Preferences so previews match the popup 1:1.
+pub(crate) struct CandidatePreview {
+    formats: SharedFormats,
+    theme: Theme,
+}
+
+impl CandidatePreview {
+    pub(crate) fn new(dwrite_factory: IDWriteFactory, theme: Theme) -> WinResult<Self> {
+        Ok(Self {
+            formats: SharedFormats::new(dwrite_factory)?,
+            theme,
+        })
+    }
+
+    pub(crate) fn shape(
+        &self,
+        snapshot: &PanelSnapshot,
+        show_annotations: bool,
+        max_width_dip: f32,
+    ) -> WinResult<CachedScene> {
+        self.formats
+            .build_scene(snapshot, show_annotations, max_width_dip)
+    }
+
+    pub(crate) fn draw(
+        &self,
+        rt: &ID2D1RenderTarget,
+        scene: &CachedScene,
+        origin: D2D_POINT_2F,
+    ) -> WinResult<()> {
+        let brushes = CachedBrushes::create(rt, &self.theme)?;
+        self.formats.draw_scene(
+            rt,
+            &brushes,
+            &self.theme,
+            scene,
+            DrawOptions {
+                origin,
+                hovered_index: None,
+                draw_border: true,
+                clear_target: false,
+            },
+        );
+        Ok(())
+    }
+}
+
+/// Owns Direct2D/DirectWrite factories, cached text formats, cached theme brushes,
+/// and the pre-shaped text layouts for the currently displayed candidate snapshot.
+pub(crate) struct Renderer {
+    hwnd: HWND,
+    d2d_factory: ID2D1Factory,
+    formats: SharedFormats,
+    theme: Theme,
+    dpi: u32,
+    draw_fallback_border: bool,
+    rt: Option<ID2D1HwndRenderTarget>,
+    brushes: Option<CachedBrushes>,
+    scene: CachedScene,
+}
+
+impl Renderer {
+    pub(crate) fn new(
+        hwnd: HWND,
+        theme: Theme,
+        dpi: u32,
+        draw_fallback_border: bool,
+    ) -> WinResult<Self> {
+        let dpi = dpi.max(72);
+        // SAFETY: Direct2D/DirectWrite factories are single-thread/shared safe COM objects.
+        unsafe {
+            let d2d_factory: ID2D1Factory = D2D1CreateFactory(
+                D2D1_FACTORY_TYPE_SINGLE_THREADED,
+                Some(&D2D1_FACTORY_OPTIONS::default()),
+            )?;
+            let dwrite_factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let formats = SharedFormats::new(dwrite_factory)?;
+
+            Ok(Self {
+                hwnd,
+                d2d_factory,
+                formats,
+                theme,
+                dpi,
+                draw_fallback_border,
+                rt: None,
+                brushes: None,
+                scene: CachedScene::default(),
+            })
+        }
+    }
+
+    pub(crate) fn layout(&self) -> &PanelLayout {
+        &self.scene.layout
+    }
+
+    pub(crate) fn theme(&self) -> Theme {
+        self.theme
+    }
+
+    pub(crate) fn set_fallback_border(&mut self, enabled: bool) {
+        self.draw_fallback_border = enabled;
+    }
+
+    pub(crate) fn set_theme(&mut self, theme: Theme) {
+        if self.theme == theme {
+            return;
+        }
+        self.theme = theme;
+        if let Some(rt) = &self.rt {
+            if let Ok(base) = rt.cast::<ID2D1RenderTarget>() {
+                self.brushes = CachedBrushes::create(&base, &self.theme).ok();
+            }
+        }
+    }
+
+    pub(crate) fn set_dpi(&mut self, dpi: u32) {
+        let clamped = dpi.max(72);
+        if self.dpi == clamped {
+            return;
+        }
+        self.dpi = clamped;
+        if let Some(rt) = &self.rt {
+            // SAFETY: Valid render target on UI thread.
+            unsafe {
+                rt.SetDpi(self.dpi as f32, self.dpi as f32);
+            }
+        }
+    }
+
+    pub(crate) fn clear_scene(&mut self) {
+        self.scene = CachedScene::default();
+    }
+
+    /// Measure visible candidates and annotation, rebuild cached DirectWrite text layouts,
+    /// and store the computed [`PanelLayout`].
+    pub(crate) fn rebuild_layout(
+        &mut self,
+        snapshot: &PanelSnapshot,
+        show_annotations: bool,
+        max_work_width_dip: f32,
+    ) -> WinResult<&PanelLayout> {
+        self.scene = self
+            .formats
+            .build_scene(snapshot, show_annotations, max_work_width_dip)?;
         Ok(&self.scene.layout)
     }
 
@@ -611,7 +867,8 @@ impl Renderer {
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
             rt
         };
-        let brushes = CachedBrushes::create(&rt, &self.theme)?;
+        let base: ID2D1RenderTarget = rt.cast()?;
+        let brushes = CachedBrushes::create(&base, &self.theme)?;
         self.rt = Some(rt);
         self.brushes = Some(brushes);
         Ok(())
@@ -626,115 +883,23 @@ impl Renderer {
         let (Some(rt), Some(brushes)) = (&self.rt, &self.brushes) else {
             return Ok(());
         };
-        let layout = &self.scene.layout;
-        let vertical = self.scene.vertical;
-        let pill_radius = (self.theme.corner_radius - 2.0).max(0.0);
-        let bg_color = rgb_to_colorf(self.theme.background, 1.0);
-
+        let base: ID2D1RenderTarget = rt.cast()?;
         // SAFETY: All Direct2D/DirectWrite objects belong to this UI thread and remain alive.
         unsafe {
-            rt.BeginDraw();
-            rt.Clear(Some(&bg_color));
-
-            if self.draw_fallback_border && layout.width > 1.0 && layout.height > 1.0 {
-                let border_rect = D2D_RECT_F {
-                    left: 0.5,
-                    top: 0.5,
-                    right: layout.width - 0.5,
-                    bottom: layout.height - 0.5,
-                };
-                let rrect = D2D1_ROUNDED_RECT {
-                    rect: border_rect,
-                    radiusX: self.theme.corner_radius,
-                    radiusY: self.theme.corner_radius,
-                };
-                rt.DrawRoundedRectangle(&rrect, &brushes.border, 1.0, None);
-            }
-
-            for (cell, visual) in layout.cells.iter().zip(self.scene.cells.iter()) {
-                let is_hovered = !cell.active && hovered_index == Some(cell.index);
-                if cell.active || is_hovered {
-                    let pill_rrect = D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F {
-                            left: cell.pill_rect.x,
-                            top: cell.pill_rect.y,
-                            right: cell.pill_rect.right(),
-                            bottom: cell.pill_rect.bottom(),
-                        },
-                        radiusX: pill_radius,
-                        radiusY: pill_radius,
-                    };
-                    let fill_brush = if cell.active {
-                        &brushes.pill
-                    } else {
-                        &brushes.pill_hover
-                    };
-                    rt.FillRoundedRectangle(&pill_rrect, fill_brush);
-                }
-
-                if let Some(ref digit_layout) = visual.digit_layout {
-                    let num_brush = if cell.active {
-                        &brushes.number_active
-                    } else {
-                        &brushes.number
-                    };
-                    let origin = D2D_POINT_2F {
-                        x: cell.text_rect.x,
-                        y: cell.text_rect.y + 0.5,
-                    };
-                    rt.DrawTextLayout(origin, digit_layout, num_brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-                }
-
-                let word_brush = if cell.active {
-                    &brushes.word_active
-                } else {
-                    &brushes.word
-                };
-                let word_origin = D2D_POINT_2F {
-                    x: cell.text_rect.x
-                        + if vertical {
-                            crate::layout::LIST_GUTTER
-                        } else {
-                            self.number_gutter_dip
-                        },
-                    y: cell.text_rect.y,
-                };
-                rt.DrawTextLayout(
-                    word_origin,
-                    &visual.word_layout,
-                    word_brush,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                );
-            }
-
-            if let Some(div_y) = layout.divider_y {
-                let p0 = D2D_POINT_2F {
-                    x: FOOTER_PADDING_X,
-                    y: div_y + 0.5,
-                };
-                let p1 = D2D_POINT_2F {
-                    x: (layout.width - FOOTER_PADDING_X).max(FOOTER_PADDING_X),
-                    y: div_y + 0.5,
-                };
-                rt.DrawLine(p0, p1, &brushes.border, 1.0, None);
-            }
-
-            if let (Some(text_rect), Some(ref footer_layout)) =
-                (layout.footer_text_rect, &self.scene.footer_layout)
-            {
-                let origin = D2D_POINT_2F {
-                    x: text_rect.x,
-                    y: text_rect.y,
-                };
-                rt.DrawTextLayout(
-                    origin,
-                    footer_layout,
-                    &brushes.annotation,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                );
-            }
-
-            rt.EndDraw(None, None)
+            base.BeginDraw();
+            self.formats.draw_scene(
+                &base,
+                brushes,
+                &self.theme,
+                &self.scene,
+                DrawOptions {
+                    origin: D2D_POINT_2F { x: 0.0, y: 0.0 },
+                    hovered_index,
+                    draw_border: self.draw_fallback_border,
+                    clear_target: true,
+                },
+            );
+            base.EndDraw(None, None)
         }
     }
 }

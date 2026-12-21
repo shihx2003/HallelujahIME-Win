@@ -1002,8 +1002,12 @@ mod tests {
 
     #[test]
     fn reload_substitutions_syncs_disk_changes() {
-        let dir =
-            std::env::temp_dir().join(format!("hallelujah-reload-subs-{}", std::process::id()));
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("server-test-tmp")
+            .join(format!("hallelujah-reload-subs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
         let db_path = dir.join("substitutions.sqlite3");

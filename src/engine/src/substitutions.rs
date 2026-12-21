@@ -4,23 +4,42 @@
 //! overwritten by upgrades (upstream schema), mirrored in a `HashMap` so the
 //! per-keystroke lookup is O(1) and never touches SQLite.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use rusqlite::{params, Connection};
+use hallelujah_protocol::MAX_STRING_LEN;
+use rusqlite::{params, Connection, TransactionBehavior};
 
 use crate::error::{EngineError, EngineResult};
 
 const SQL_CREATE: &str =
     "CREATE TABLE IF NOT EXISTS substitutions (key TEXT PRIMARY KEY, value TEXT)";
 const SQL_SELECT_ALL: &str = "SELECT key, value FROM substitutions";
-const SQL_UPSERT: &str = "INSERT OR REPLACE INTO substitutions (key, value) VALUES (?1, ?2)";
-const SQL_DELETE: &str = "DELETE FROM substitutions WHERE key = ?1";
+const SQL_INSERT: &str = "INSERT INTO substitutions (key, value) VALUES (?1, ?2)";
+const SQL_DELETE: &str = "DELETE FROM substitutions WHERE key = ?1 COLLATE NOCASE";
+const SQL_DELETE_MATCHING: &str =
+    "DELETE FROM substitutions WHERE key = ?1 COLLATE NOCASE AND value = ?2";
+const SQL_EXISTS_NOCASE: &str =
+    "SELECT EXISTS(SELECT 1 FROM substitutions WHERE key = ?1 COLLATE NOCASE)";
 
 /// Normalises a key: trimmed and lower-cased, since lookups use the
 /// lower-cased typed buffer (upstream `self.substitutions[buffer]`).
 fn normalize_key(key: &str) -> String {
     key.trim().to_lowercase()
+}
+
+fn is_valid_key(key: &str) -> bool {
+    !key.is_empty() && key.bytes().all(|b| b.is_ascii_lowercase())
+}
+
+fn validate_value(value: &str) -> EngineResult<()> {
+    if value.trim().is_empty() {
+        return Err(EngineError::InvalidInput("substitution value is empty"));
+    }
+    if value.len() > MAX_STRING_LEN {
+        return Err(EngineError::InvalidInput("substitution value is too long"));
+    }
+    Ok(())
 }
 
 /// SQLite-backed substitution table with an in-memory cache.
@@ -93,10 +112,18 @@ impl SubstitutionStore {
         if key.is_empty() {
             return Err(EngineError::InvalidInput("substitution key is empty"));
         }
-        if value.is_empty() {
-            return Err(EngineError::InvalidInput("substitution value is empty"));
+        if !is_valid_key(&key) {
+            return Err(EngineError::InvalidInput(
+                "substitution key must contain ASCII letters only",
+            ));
         }
-        self.connection.execute(SQL_UPSERT, params![key, value])?;
+        validate_value(value)?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(SQL_DELETE, params![&key])?;
+        tx.execute(SQL_INSERT, params![&key, value])?;
+        tx.commit()?;
         self.cache.insert(key, value.to_owned());
         Ok(())
     }
@@ -127,27 +154,31 @@ impl SubstitutionStore {
         if next.len() != after.len()
             || after
                 .iter()
-                .any(|(k, v)| k.is_empty() || normalize_key(k) != *k || v.is_empty())
+                .any(|(k, v)| !is_valid_key(k) || validate_value(v).is_err())
         {
             return Err(EngineError::InvalidInput("invalid shortcut or expansion"));
         }
-        let tx = self.connection.transaction()?;
+        let before_keys: HashSet<&str> = before.iter().map(|(k, _)| k.as_str()).collect();
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         for (key, value) in before {
             if next.get(key) != Some(value)
-                && tx.execute(
-                    "DELETE FROM substitutions WHERE key = ?1 COLLATE NOCASE AND value = ?2",
-                    params![key, value],
-                )? != 1
+                && tx.execute(SQL_DELETE_MATCHING, params![key, value])? != 1
             {
                 return Err(stale);
             }
         }
         for (key, value) in after {
             if self.cache.get(key) != Some(value) {
-                tx.execute(
-                    "INSERT INTO substitutions (key,value) VALUES (?1,?2)",
-                    params![key, value],
-                )?;
+                if !before_keys.contains(key.as_str()) {
+                    let exists: i64 =
+                        tx.query_row(SQL_EXISTS_NOCASE, params![key], |row| row.get(0))?;
+                    if exists != 0 {
+                        return Err(stale);
+                    }
+                }
+                tx.execute(SQL_INSERT, params![key, value])?;
             }
         }
         tx.commit()?;
@@ -240,6 +271,91 @@ mod tests {
             store.add("k", ""),
             Err(EngineError::InvalidInput(_))
         ));
+        assert!(matches!(
+            store.add("k", "   "),
+            Err(EngineError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store.add("k1", "x"),
+            Err(EngineError::InvalidInput(_))
+        ));
+        let oversized = "a".repeat(MAX_STRING_LEN + 1);
+        assert!(matches!(
+            store.add("ok", &oversized),
+            Err(EngineError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn edit_validates_ascii_lowercase_keys_value_bounds_and_nocase_uniqueness() {
+        let mut store = SubstitutionStore::open_in_memory().unwrap();
+        // Uppercase key rejected
+        assert!(matches!(
+            store.edit(&[], &[("BTW".to_owned(), "by the way".to_owned())]),
+            Err(EngineError::InvalidInput(_))
+        ));
+        // Non-ASCII / digit key rejected
+        assert!(matches!(
+            store.edit(&[], &[("a1".to_owned(), "x".to_owned())]),
+            Err(EngineError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store.edit(&[], &[("café".to_owned(), "x".to_owned())]),
+            Err(EngineError::InvalidInput(_))
+        ));
+        // Whitespace-only value rejected
+        assert!(matches!(
+            store.edit(&[], &[("btw".to_owned(), "   ".to_owned())]),
+            Err(EngineError::InvalidInput(_))
+        ));
+        // Oversized value rejected
+        let oversized = "a".repeat(MAX_STRING_LEN + 1);
+        assert!(matches!(
+            store.edit(&[], &[("btw".to_owned(), oversized)]),
+            Err(EngineError::InvalidInput(_))
+        ));
+        assert!(store.is_empty());
+
+        // Max-length value accepted
+        let exact_max = "a".repeat(MAX_STRING_LEN);
+        store
+            .edit(&[], &[("btw".to_owned(), exact_max.clone())])
+            .unwrap();
+        assert_eq!(store.get("btw"), Some(exact_max.as_str()));
+
+        // External uppercase row with same key is rejected on conflicting insert
+        let mut store2 = SubstitutionStore::open_in_memory().unwrap();
+        store2
+            .connection
+            .execute(SQL_INSERT, params!["YEM", "external"])
+            .unwrap();
+        // Without reload, cache is empty so `before = []` passes, but SQL_EXISTS_NOCASE catches 'YEM'!
+        assert!(matches!(
+            store2.edit(&[], &[("yem".to_owned(), "mine".to_owned())]),
+            Err(EngineError::InvalidInput(_))
+        ));
+        assert!(store2.is_empty());
+
+        // `add` and `remove` also handle mixed-case rows via COLLATE NOCASE
+        store2.add("yem", "updated").unwrap();
+        assert_eq!(
+            store2
+                .connection
+                .query_row("SELECT COUNT(*) FROM substitutions", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(store2.get("yem"), Some("updated"));
+        assert!(store2.remove("YEM").unwrap());
+        assert_eq!(
+            store2
+                .connection
+                .query_row("SELECT COUNT(*) FROM substitutions", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
     }
 
     #[test]

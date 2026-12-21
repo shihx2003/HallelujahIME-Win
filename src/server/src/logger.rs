@@ -109,7 +109,12 @@ mod tests {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.subsec_nanos());
-        std::env::temp_dir().join(format!("hallelujah-logger-{label}-{pid}-{nanos}"))
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("server-test-tmp")
+            .join(format!("hallelujah-logger-{label}-{pid}-{nanos}"))
     }
 
     #[test]

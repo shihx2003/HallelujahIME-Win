@@ -49,6 +49,7 @@ struct AppState {
     dpi: u32,
     show_annotations: bool,
     open_settings: Option<crate::Preferences>,
+    save_results: Vec<crate::SaveOutcome>,
     settings_error: Option<&'static str>,
     visible: bool,
     hovered_index: Option<usize>,
@@ -106,6 +107,7 @@ impl AppState {
                     layout_dirty = true;
                 }
                 UiCommand::ShowSettings(config) => self.open_settings = Some(config),
+                UiCommand::SettingsSaveResult(outcome) => self.save_results.push(outcome),
                 UiCommand::SettingsError(message) => self.settings_error = Some(message),
                 UiCommand::SetTheme(theme) => {
                     self.renderer.set_theme(theme);
@@ -537,6 +539,7 @@ fn run_ui_loop(
             dpi,
             show_annotations: config.initial_show_annotations,
             open_settings: None,
+            save_results: Vec::new(),
             settings_error: None,
             visible: false,
             hovered_index: None,
@@ -570,7 +573,12 @@ fn run_ui_loop(
                 if let Some(d) = &dialog {
                     d.show(preferences);
                 } else {
-                    crate::settings::report_error("Unable to open Preferences.");
+                    eprintln!("HallelujahIME-Win: unable to open Preferences window");
+                }
+            }
+            for outcome in (*state_ptr).save_results.drain(..) {
+                if let Some(d) = &dialog {
+                    d.apply_save_outcome(outcome);
                 }
             }
             if checked != (*state_ptr).show_annotations {
@@ -580,7 +588,11 @@ fn run_ui_loop(
                 }
             }
             if let Some(message) = (*state_ptr).settings_error.take() {
-                crate::settings::report_error(message);
+                if let Some(d) = &dialog {
+                    d.show_banner_error(message);
+                } else {
+                    eprintln!("HallelujahIME-Win: {message}");
+                }
             }
         }
 

@@ -239,18 +239,26 @@ impl InputSession {
 
     pub fn configure<P: CandidateProvider>(&mut self, provider: &P, config: SessionConfig) {
         let selected = self.grid.selected_index();
-        if self.config.vertical != config.vertical
-            || self.config.grid_columns != config.grid_columns
-        {
+        let layout_changed = self.config.vertical != config.vertical
+            || self.config.grid_columns != config.grid_columns;
+        let candidates_changed =
+            self.config.pinyin != config.pinyin || self.config.raw_position != config.raw_position;
+        self.config = config;
+        if layout_changed || (candidates_changed && self.is_composing()) {
             let columns = if config.vertical {
                 LIST_PAGE_SIZE
             } else {
                 config.grid_columns
             };
             self.grid = GridState::new(self.candidates.len(), columns);
+        }
+        if candidates_changed && self.is_composing() {
+            self.refresh_candidates(provider);
+            return;
+        }
+        if layout_changed {
             self.grid.select(selected, config.vertical);
         }
-        self.config = config;
         self.refresh_annotation(provider);
     }
 
@@ -752,6 +760,103 @@ mod tests {
         );
         let out = session.handle_key(&FakeProvider, KeyInput::key_down(50, Some('2')));
         assert_eq!(out.text, "about ");
+    }
+
+    #[test]
+    fn configure_refreshes_candidates_when_pinyin_or_raw_position_changes_live() {
+        struct PinyinProvider;
+        impl CandidateProvider for PinyinProvider {
+            fn candidates(&self, input: &str) -> Vec<CandidateItem> {
+                self.configured_candidates(input, SessionConfig::default())
+            }
+
+            fn configured_candidates(
+                &self,
+                input: &str,
+                config: SessionConfig,
+            ) -> Vec<CandidateItem> {
+                if input == "suanfa" && config.pinyin {
+                    let mut items = vec![
+                        CandidateItem::new("suanfa", CandidateSource::Exact, 0),
+                        CandidateItem::new("算法", CandidateSource::Pinyin, 0),
+                        CandidateItem::new("algorithm", CandidateSource::Pinyin, 100),
+                    ];
+                    if config.raw_position > 1 {
+                        let end = (config.raw_position - 1).min(items.len() - 1);
+                        items[..=end].rotate_left(1);
+                    }
+                    items
+                } else {
+                    vec![CandidateItem::new(input, CandidateSource::Exact, 0)]
+                }
+            }
+
+            fn annotation(&self, word: &str) -> Option<WordAnnotation> {
+                (word == "algorithm").then(|| WordAnnotation {
+                    ipa: "ˈælgərɪðəm".to_owned(),
+                    translations: vec!["n. 算法".to_owned()],
+                })
+            }
+        }
+
+        let mut session = InputSession::new(SessionConfig {
+            vertical: true,
+            pinyin: true,
+            raw_position: 1,
+            ..Default::default()
+        });
+        for ch in "suanfa".chars() {
+            session.handle_key(&PinyinProvider, KeyInput::letter(ch));
+        }
+        let words = |s: &InputSession| {
+            s.snapshot()
+                .candidates
+                .into_iter()
+                .map(|c| c.word)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(words(&session), ["suanfa", "算法", "algorithm"]);
+
+        // Change raw_position while composing -> candidates reorder immediately.
+        session.configure(
+            &PinyinProvider,
+            SessionConfig {
+                vertical: true,
+                pinyin: true,
+                raw_position: 2,
+                ..Default::default()
+            },
+        );
+        assert_eq!(words(&session), ["算法", "suanfa", "algorithm"]);
+        assert_eq!(session.snapshot().active_index, 0);
+
+        // Toggle pinyin off AND switch to horizontal layout simultaneously while composing.
+        session.configure(
+            &PinyinProvider,
+            SessionConfig {
+                vertical: false,
+                grid_columns: 5,
+                pinyin: false,
+                raw_position: 2,
+                ..Default::default()
+            },
+        );
+        assert_eq!(words(&session), ["suanfa"]);
+        assert_eq!(session.snapshot().grid_columns, 5);
+        assert!(!session.snapshot().vertical);
+
+        // Toggle pinyin back on while composing -> restores pinyin candidates.
+        session.configure(
+            &PinyinProvider,
+            SessionConfig {
+                vertical: false,
+                grid_columns: 5,
+                pinyin: true,
+                raw_position: 3,
+                ..Default::default()
+            },
+        );
+        assert_eq!(words(&session), ["算法", "algorithm", "suanfa"]);
     }
 
     #[test]

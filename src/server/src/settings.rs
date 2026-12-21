@@ -1,5 +1,9 @@
 use hallelujah_protocol::SessionConfig;
-use std::{fs, io, path::Path};
+use std::{
+    fs,
+    io::{self, Write},
+    path::Path,
+};
 
 fn parse(contents: &str) -> SessionConfig {
     let mut config = SessionConfig {
@@ -52,10 +56,17 @@ fn encode(config: SessionConfig) -> String {
 
 pub fn save(path: &Path, config: SessionConfig) -> io::Result<()> {
     let temp = path.with_extension(format!("ini.{}.tmp", std::process::id()));
-    fs::write(&temp, encode(config))?;
-    fs::rename(&temp, path).inspect_err(|_| {
+    let result = (|| {
+        let mut file = fs::File::create(&temp)?;
+        file.write_all(encode(config).as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp, path)
+    })();
+    if result.is_err() {
         let _ = fs::remove_file(&temp);
-    })
+    }
+    result
 }
 
 #[test]
@@ -69,8 +80,66 @@ fn preferences_round_trip() {
             && !grid.commit_word_with_space
     );
     assert_eq!(parse(&encode(grid)), grid);
+    let list = parse("layout=list\ngrid_columns=2\nraw_position=99\npinyin=invalid");
+    assert!(list.vertical && list.pinyin);
+    assert_eq!((list.grid_columns, list.raw_position), (5, 9));
     let custom = parse("skin=green-horizontal\ngrid_columns=9\npinyin=false\nraw_position=3");
     assert!(!custom.vertical && !custom.pinyin);
     assert_eq!((custom.grid_columns, custom.raw_position), (9, 3));
     assert_eq!(parse(&encode(custom)), custom);
+}
+
+#[test]
+fn save_replaces_existing_file_atomically_and_cleans_temp() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("target")
+        .join("server-test-tmp")
+        .join(format!("settings-save-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("settings.ini");
+
+    let first = SessionConfig {
+        vertical: true,
+        grid_columns: 7,
+        pinyin: true,
+        raw_position: 1,
+        show_annotation: true,
+        highlight_completion: true,
+        commit_word_with_space: true,
+    };
+    save(&path, first).unwrap();
+    assert_eq!(load(&path), first);
+
+    let second = SessionConfig {
+        vertical: false,
+        grid_columns: 8,
+        pinyin: false,
+        raw_position: 4,
+        show_annotation: false,
+        highlight_completion: false,
+        commit_word_with_space: false,
+    };
+    save(&path, second).unwrap();
+    assert_eq!(load(&path), second);
+
+    let temp = path.with_extension(format!("ini.{}.tmp", std::process::id()));
+    assert!(!temp.exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn save_returns_error_when_target_is_a_directory() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("target")
+        .join("server-test-tmp")
+        .join(format!("settings-dir-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    assert!(save(&dir, SessionConfig::default()).is_err());
+    let _ = fs::remove_dir_all(&dir);
 }

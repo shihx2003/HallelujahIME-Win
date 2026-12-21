@@ -29,3 +29,7 @@ windows = { version = "0.58", features = [
 [[example]]
 name = "preview"
 path = "examples/preview.rs"
+
+[[example]]
+name = "prefs_capture"
+path = "examples/prefs_capture.rs"

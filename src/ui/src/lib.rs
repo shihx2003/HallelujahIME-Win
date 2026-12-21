@@ -17,6 +17,9 @@ mod renderer;
 #[cfg(windows)]
 mod settings;
 #[cfg(windows)]
+#[doc(hidden)]
+pub use settings::{capture_prefs_view_bgra, model as prefs_model};
+#[cfg(windows)]
 mod tray;
 #[cfg(windows)]
 mod window;
@@ -65,6 +68,21 @@ impl Theme {
 pub struct Preferences {
     pub config: SessionConfig,
     pub substitutions: Vec<(String, String)>,
+}
+
+/// Result of persisting preferences from the backend server back to the UI thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveOutcome {
+    Saved {
+        preferences: Preferences,
+    },
+    SubstitutionsFailed {
+        message: String,
+    },
+    IniFailed {
+        message: String,
+        saved_substitutions: Vec<(String, String)>,
+    },
 }
 
 /// Events emitted by the UI thread back to the backend server.
@@ -141,6 +159,7 @@ pub(crate) enum UiCommand {
     HidePanel,
     SetShowAnnotationsChecked(bool),
     ShowSettings(Preferences),
+    SettingsSaveResult(SaveOutcome),
     SettingsError(&'static str),
     SetTheme(Theme),
     Quit,
@@ -215,6 +234,11 @@ impl UiHandle {
     pub fn show_settings(&self, config: Preferences) {
         self.queue.push(UiCommand::ShowSettings(config));
     }
+
+    pub fn settings_save_result(&self, outcome: SaveOutcome) {
+        self.queue.push(UiCommand::SettingsSaveResult(outcome));
+    }
+
     pub fn settings_error(&self, message: &'static str) {
         self.queue.push(UiCommand::SettingsError(message));
     }
