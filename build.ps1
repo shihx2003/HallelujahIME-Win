@@ -235,6 +235,7 @@ function Publish-Release {
     if (Test-Path -LiteralPath $aliasesPath -PathType Leaf) {
         $entries += @{ Source = "dist/assets/pinyin_aliases.tsv"; Entry = "$label/data/pinyin_aliases.tsv" }
     }
+    Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = Join-Path $DistDir "$label.zip"
     $temp = Join-Path $DistDir "$label.$([guid]::NewGuid().ToString('N')).tmp"

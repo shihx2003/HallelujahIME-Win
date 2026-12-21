@@ -1,5 +1,9 @@
 #include <winver.h>
+#ifdef IME_SERVER
 100 ICON "HallelujahIME.ico"
+#else
+100 ICON "HallelujahTsf.ico"
+#endif
 #define AS_TEXT_(v) #v
 #define AS_TEXT(v) AS_TEXT_(v)
 #define VERSION AS_TEXT(MAJOR_VER) "." AS_TEXT(MINOR_VER) "." AS_TEXT(PATCH_VER)
