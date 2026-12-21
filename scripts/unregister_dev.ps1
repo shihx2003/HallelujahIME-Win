@@ -23,10 +23,15 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     exit 1
 }
 
-# 2. Resolve dist directory relative to this script.
+# 2. Resolve DLL directory relative to this script (Release `dll/` or dev `dist/`).
 $repoRoot = Split-Path -Parent $PSScriptRoot
 if ([string]::IsNullOrWhiteSpace($DistDir)) {
-    $DistDir = Join-Path $repoRoot 'dist'
+    $releaseDllDir = Join-Path $repoRoot 'dll'
+    if (Test-Path -LiteralPath (Join-Path $releaseDllDir 'HallelujahTsf64.dll') -PathType Leaf) {
+        $DistDir = $releaseDllDir
+    } else {
+        $DistDir = Join-Path $repoRoot 'dist'
+    }
 }
 $DistDir = [System.IO.Path]::GetFullPath($DistDir)
 

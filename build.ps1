@@ -98,6 +98,10 @@ function Publish-Dictionary {
         }
     }
     & (Join-Path $RepoRoot "scripts\prepare_assets.ps1") -SourceDir $source -DestDir $dest
+    $aliasesSrc = Join-Path $source "pinyin_aliases.tsv"
+    if (Test-Path -LiteralPath $aliasesSrc -PathType Leaf) {
+        Copy-Item -LiteralPath $aliasesSrc -Destination (Join-Path $dest "pinyin_aliases.tsv") -Force
+    }
 }
 
 function Publish-TsfDll([string]$Source, [string]$Destination) {
@@ -213,19 +217,32 @@ function Publish-Release {
     }
     $label = "HallelujahIME-Win-v$version"
     Set-Content -LiteralPath (Join-Path $DistDir "VERSION.txt") -Value $label -Encoding ASCII
-    # Explicit allowlist. Never archive a developer's data, logs or loaded DLL backups.
-    $entries = @("README.md", "LICENSE", "scripts/register_dev.ps1", "scripts/unregister_dev.ps1",
-        "dist/VERSION.txt", "dist/assets/phonex_encoded_words.json",
-        "dist/assets/words_with_frequency_and_translation_and_ipa.sqlite3")
-    foreach ($name in $binaries) { $entries += "dist/$name" }
+    # Explicit allowlist organized into scripts/, data/, dll/, exe/.
+    # Never archive a developer's personal settings.ini, substitutions.sqlite3, logs, or .old DLL backups.
+    $entries = @(
+        @{ Source = "README.md"; Entry = "$label/README.md" },
+        @{ Source = "LICENSE"; Entry = "$label/LICENSE" },
+        @{ Source = "dist/VERSION.txt"; Entry = "$label/VERSION.txt" },
+        @{ Source = "scripts/register_dev.ps1"; Entry = "$label/scripts/register_dev.ps1" },
+        @{ Source = "scripts/unregister_dev.ps1"; Entry = "$label/scripts/unregister_dev.ps1" },
+        @{ Source = "dist/assets/phonex_encoded_words.json"; Entry = "$label/data/phonex_encoded_words.json" },
+        @{ Source = "dist/assets/words_with_frequency_and_translation_and_ipa.sqlite3"; Entry = "$label/data/words_with_frequency_and_translation_and_ipa.sqlite3" },
+        @{ Source = "dist/HallelujahTsf64.dll"; Entry = "$label/dll/HallelujahTsf64.dll" },
+        @{ Source = "dist/HallelujahTsf32.dll"; Entry = "$label/dll/HallelujahTsf32.dll" },
+        @{ Source = "dist/HallelujahIME.exe"; Entry = "$label/exe/HallelujahIME.exe" }
+    )
+    $aliasesPath = Join-Path $DistDir "assets/pinyin_aliases.tsv"
+    if (Test-Path -LiteralPath $aliasesPath -PathType Leaf) {
+        $entries += @{ Source = "dist/assets/pinyin_aliases.tsv"; Entry = "$label/data/pinyin_aliases.tsv" }
+    }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = Join-Path $DistDir "$label.zip"
     $temp = Join-Path $DistDir "$label.$([guid]::NewGuid().ToString('N')).tmp"
     $archive = [IO.Compression.ZipFile]::Open($temp, [IO.Compression.ZipArchiveMode]::Create)
     try {
-        foreach ($entry in $entries) {
+        foreach ($item in $entries) {
             [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
-                $archive, (Join-Path $RepoRoot $entry), "$label/$entry")
+                $archive, (Join-Path $RepoRoot $item.Source), $item.Entry)
         }
     } finally { $archive.Dispose() }
     Move-Item -LiteralPath $temp -Destination $zip -Force

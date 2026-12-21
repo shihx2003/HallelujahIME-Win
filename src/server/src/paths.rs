@@ -36,12 +36,12 @@ impl AppPaths {
 
     /// Resolves portable paths starting from an explicit executable directory.
     ///
-    /// Looks for `assets/` containing the dictionary database next to the exe
-    /// first, then falls back to ancestor directories when running from
-    /// `dist/`, `target/release/`, or `target/debug/deps/`.
+    /// Supports both the developer `dist/` layout (`HallelujahIME.exe` next to
+    /// `assets/` and `data/`) and the Release package layout (`exe/HallelujahIME.exe`
+    /// with sibling `dll/`, `data/`, and `scripts/` directories).
     pub fn resolve_from_exe_dir(exe_dir: &Path) -> Self {
         let assets_dir = find_assets_dir(exe_dir).unwrap_or_else(|| exe_dir.join("assets"));
-        let data_dir = exe_dir.join("data");
+        let data_dir = resolve_data_dir(exe_dir);
         let logs_dir = data_dir.join("logs");
         let substitutions_db = data_dir.join(SUBSTITUTIONS_FILE);
         let settings_file = data_dir.join(SETTINGS_FILE);
@@ -78,13 +78,30 @@ impl AppPaths {
     }
 }
 
+fn resolve_data_dir(exe_dir: &Path) -> PathBuf {
+    let is_exe_subdir = exe_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("exe"));
+    if is_exe_subdir {
+        if let Some(parent) = exe_dir.parent() {
+            if parent.join("data").is_dir() || parent.join("dll").is_dir() {
+                return parent.join("data");
+            }
+        }
+    }
+    exe_dir.join("data")
+}
+
 fn find_assets_dir(start_dir: &Path) -> Option<PathBuf> {
     let mut dir = Some(start_dir);
     for _ in 0..5 {
         let current = dir?;
-        let candidate = current.join("assets");
-        if candidate.join(DICTIONARY_FILE).is_file() {
-            return Some(candidate);
+        for sub in ["assets", "data"] {
+            let candidate = current.join(sub);
+            if candidate.join(DICTIONARY_FILE).is_file() {
+                return Some(candidate);
+            }
         }
         dir = current.parent();
     }
@@ -132,6 +149,40 @@ mod tests {
         let paths = AppPaths::resolve_from_exe_dir(&dist);
         assert_eq!(paths.assets_dir, assets);
         assert_eq!(paths.data_dir, dist.join("data"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolves_release_package_layout_with_exe_dll_data_scripts() {
+        let tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("server-test-tmp")
+            .join(format!("paths-release-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let exe_dir = tmp.join("exe");
+        let dll_dir = tmp.join("dll");
+        let data_dir = tmp.join("data");
+        let scripts_dir = tmp.join("scripts");
+        std::fs::create_dir_all(&exe_dir).expect("create exe");
+        std::fs::create_dir_all(&dll_dir).expect("create dll");
+        std::fs::create_dir_all(&data_dir).expect("create data");
+        std::fs::create_dir_all(&scripts_dir).expect("create scripts");
+        std::fs::write(data_dir.join(DICTIONARY_FILE), b"").expect("create fake dict");
+        std::fs::write(scripts_dir.join("register_dev.ps1"), b"").expect("create fake script");
+
+        let paths = AppPaths::resolve_from_exe_dir(&exe_dir);
+        assert_eq!(paths.exe_dir, exe_dir);
+        assert_eq!(paths.assets_dir, data_dir);
+        assert_eq!(paths.data_dir, data_dir);
+        assert_eq!(paths.logs_dir, data_dir.join("logs"));
+        assert_eq!(paths.substitutions_db, data_dir.join(SUBSTITUTIONS_FILE));
+        assert_eq!(
+            paths.script_path("register_dev.ps1"),
+            Some(scripts_dir.join("register_dev.ps1"))
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
