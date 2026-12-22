@@ -99,6 +99,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         theme: Theme::verdant(),
         show_tray: true,
         initial_show_annotations: show_annotations,
+        initial_switch_shortcut: hallelujah_protocol::SwitchShortcut::Disabled,
         tray_tooltip: "HallelujahIME-Win (Preview)".to_string(),
     };
 

@@ -107,6 +107,7 @@ fn sample_prefs(vertical: bool) -> Preferences {
             pinyin: true,
             raw_position: 2,
             grid_columns: 7,
+            switch_shortcut: hallelujah_protocol::SwitchShortcut::default_shift_caps(),
         },
         substitutions: vec![
             ("brb".into(), "be right back".into()),

@@ -52,12 +52,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, CS_DBLCLKS, CS_HREDRAW,
     CS_VREDRAW, EN_CHANGE, EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC,
     HMENU, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IDC_IBEAM, MSG, SWP_NOACTIVATE, SWP_NOZORDER,
-    SW_HIDE, SW_RESTORE, SW_SHOW, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND,
+    SW_HIDE, SW_RESTORE, SW_SHOW, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND,
     WM_CTLCOLOREDIT, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_SETICON,
     WM_SIZE, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, WS_MINIMIZEBOX,
     WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
 };
+
+use crate::ime_switch::{decode_recorded_msg, set_shortcut_recorder, WM_APP_RECORDED_SHORTCUT};
 
 use self::model::{
     compute_layout, dip_to_px, px_to_dip, window_client_size_px, FocusId, PrefsLayout, PrefsPage,
@@ -202,6 +204,7 @@ impl SettingsDialog {
     }
 
     pub fn show(&self, preferences: Preferences) {
+        self.state.stop_recording();
         unsafe {
             if !IsWindowVisible(self.hwnd).as_bool() {
                 self.state.model.borrow_mut().load_preferences(preferences);
@@ -225,6 +228,7 @@ impl SettingsDialog {
     }
 
     pub fn apply_save_outcome(&self, outcome: SaveOutcome) {
+        self.state.stop_recording();
         let should_hide = self.state.model.borrow_mut().apply_save_outcome(outcome);
         if should_hide {
             self.state.sync_edits_from_model();
@@ -274,6 +278,9 @@ impl SettingsDialog {
             }
 
             if msg.message == WM_KEYDOWN {
+                if self.state.model.borrow().recording_shortcut {
+                    return false;
+                }
                 let vk = msg.wParam.0 as u16;
                 if vk == VK_TAB.0 {
                     let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
@@ -292,6 +299,7 @@ impl SettingsDialog {
 
 impl Drop for SettingsDialog {
     fn drop(&mut self) {
+        self.state.stop_recording();
         self.state.rt.replace(None);
         unsafe {
             let _ = DestroyWindow(self.hwnd);
@@ -559,7 +567,33 @@ impl State {
         self.repaint_now();
     }
 
+    fn start_recording(&self) {
+        self.model.borrow_mut().recording_shortcut = true;
+        set_shortcut_recorder(Some(self.hwnd.get()));
+    }
+
+    fn stop_recording(&self) {
+        let was_recording = {
+            let mut m = self.model.borrow_mut();
+            let prev = m.recording_shortcut;
+            m.recording_shortcut = false;
+            prev
+        };
+        if was_recording {
+            set_shortcut_recorder(None);
+        }
+    }
+
+    fn on_recorded_shortcut(&self, wp: WPARAM, lp: LPARAM) {
+        self.stop_recording();
+        if let Some(shortcut) = decode_recorded_msg(wp.0, lp.0) {
+            self.model.borrow_mut().draft_config.switch_shortcut = shortcut;
+        }
+        self.repaint_now();
+    }
+
     fn trigger_save(&self) {
+        self.stop_recording();
         let pending = self.model.borrow_mut().prepare_save();
         self.recompute_layout_and_edits();
         self.repaint_now();
@@ -572,6 +606,11 @@ impl State {
     }
 
     fn handle_escape(&self) {
+        if self.model.borrow().recording_shortcut {
+            self.stop_recording();
+            self.repaint_now();
+            return;
+        }
         let should_hide = self.model.borrow_mut().handle_escape();
         if should_hide {
             unsafe {
@@ -610,6 +649,9 @@ impl State {
     }
 
     fn activate_id(&self, id: FocusId) {
+        if id != FocusId::SwitchShortcut {
+            self.stop_recording();
+        }
         match id {
             FocusId::NavAppearance => {
                 self.model.borrow_mut().set_page(PrefsPage::Appearance);
@@ -657,6 +699,19 @@ impl State {
                 if m.draft_config.pinyin {
                     m.draft_config.raw_position = p.clamp(1, 9);
                 }
+            }
+            FocusId::SwitchShortcut => {
+                let is_rec = self.model.borrow().recording_shortcut;
+                if is_rec {
+                    self.stop_recording();
+                } else {
+                    self.start_recording();
+                }
+            }
+            FocusId::SwitchShortcutClear => {
+                self.stop_recording();
+                self.model.borrow_mut().draft_config.switch_shortcut =
+                    hallelujah_protocol::SwitchShortcut::Disabled;
             }
             FocusId::SubSubmit => {
                 self.submit_substitution();
@@ -863,6 +918,10 @@ impl State {
                 l.hit_test_table_row(x, y),
             )
         };
+        if hit != Some(FocusId::SwitchShortcut) && self.model.borrow().recording_shortcut {
+            self.stop_recording();
+            self.repaint_now();
+        }
         if let Some(tr) = track {
             if RectF::new(tr.x - 4.0, tr.y, tr.width + 8.0, tr.height).contains(x, y) {
                 self.dragging_scroll.set(true);
@@ -1180,8 +1239,21 @@ unsafe extern "system" fn prefs_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
             LRESULT(0)
         }
         WM_KEYDOWN => {
-            state.on_keydown(wp.0 as u16);
+            if !state.model.borrow().recording_shortcut {
+                state.on_keydown(wp.0 as u16);
+            }
             LRESULT(0)
+        }
+        WM_APP_RECORDED_SHORTCUT => {
+            state.on_recorded_shortcut(wp, lp);
+            LRESULT(0)
+        }
+        WM_ACTIVATE => {
+            if (wp.0 & 0xFFFF) == 0 && state.model.borrow().recording_shortcut {
+                state.stop_recording();
+                state.repaint_now();
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_DPICHANGED => {
             let new_dpi = (wp.0 & 0xFFFF) as u32;
@@ -1205,6 +1277,7 @@ unsafe extern "system" fn prefs_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
             LRESULT(0)
         }
         WM_CLOSE => {
+            state.stop_recording();
             let _ = ShowWindow(hwnd, SW_HIDE);
             LRESULT(0)
         }

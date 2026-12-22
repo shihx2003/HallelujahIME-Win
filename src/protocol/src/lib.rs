@@ -15,8 +15,8 @@ pub use pipe::{current_session_id, pipe_name_for_session};
 pub use types::{
     msg_type, session_pipe_path, CandidateItem, CandidateSource, CaretRect, KeyAction,
     KeyModifiers, PanelSnapshot, PipeRequest, PipeResponse, ProtocolError, SessionConfig,
-    WordAnnotation, FRAME_HEADER_LEN, IPC_DEFAULT_TIMEOUT_MS, IPC_PIPE_PREFIX, LIST_PAGE_SIZE,
-    MAX_FRAME_PAYLOAD, MAX_STRING_LEN, PROTOCOL_VERSION,
+    ShortcutModifiers, SwitchShortcut, WordAnnotation, FRAME_HEADER_LEN, IPC_DEFAULT_TIMEOUT_MS,
+    IPC_PIPE_PREFIX, LIST_PAGE_SIZE, MAX_FRAME_PAYLOAD, MAX_STRING_LEN, PROTOCOL_VERSION,
 };
 
 #[cfg(test)]
@@ -420,6 +420,77 @@ mod tests {
         );
 
         server_thread.join().expect("server thread panicked");
+    }
+
+    #[test]
+    fn switch_shortcut_round_trips_and_formats() {
+        let cases = [
+            (SwitchShortcut::Disabled, "off", "Off"),
+            (SwitchShortcut::BothShifts, "both_shifts", "LShift + RShift"),
+            (
+                SwitchShortcut::default_shift_caps(),
+                "shift+capslock",
+                "Shift + CapsLock",
+            ),
+            (
+                SwitchShortcut::SingleKey(SwitchShortcut::VK_CAPITAL),
+                "capslock",
+                "CapsLock",
+            ),
+            (
+                SwitchShortcut::SingleKey(SwitchShortcut::VK_RMENU),
+                "ralt",
+                "Right Alt",
+            ),
+            (
+                SwitchShortcut::SingleKey(SwitchShortcut::VK_RSHIFT),
+                "rshift",
+                "Right Shift",
+            ),
+            (
+                SwitchShortcut::Chord {
+                    modifiers: ShortcutModifiers::CTRL,
+                    vk: SwitchShortcut::VK_SPACE,
+                },
+                "ctrl+space",
+                "Ctrl + Space",
+            ),
+            (
+                SwitchShortcut::ModifierChord(ShortcutModifiers::CTRL | ShortcutModifiers::SHIFT),
+                "ctrl+shift",
+                "Ctrl + Shift",
+            ),
+            (
+                SwitchShortcut::ModifierChord(ShortcutModifiers::ALT | ShortcutModifiers::SHIFT),
+                "alt+shift",
+                "Alt + Shift",
+            ),
+            (
+                SwitchShortcut::ModifierChord(ShortcutModifiers::CTRL | ShortcutModifiers::ALT),
+                "ctrl+alt",
+                "Ctrl + Alt",
+            ),
+            (
+                SwitchShortcut::Chord {
+                    modifiers: ShortcutModifiers::ALT,
+                    vk: 0xC0,
+                },
+                "alt+backtick",
+                "Alt + `",
+            ),
+        ];
+        for (shortcut, ini, display) in cases {
+            assert_eq!(shortcut.to_ini_value(), ini);
+            assert_eq!(shortcut.display_label(), display);
+            assert_eq!(SwitchShortcut::parse_ini(ini), Some(shortcut));
+        }
+        assert_eq!(
+            SwitchShortcut::parse_ini("lshift+rshift"),
+            Some(SwitchShortcut::BothShifts)
+        );
+        assert_eq!(SwitchShortcut::parse_ini("space"), None);
+        assert_eq!(SwitchShortcut::parse_ini("ctrl"), None);
+        assert_eq!(SwitchShortcut::parse_ini("shift"), None);
     }
 
     #[cfg(windows)]

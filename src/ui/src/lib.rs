@@ -8,8 +8,9 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 
-use hallelujah_protocol::{CaretRect, PanelSnapshot, SessionConfig};
+use hallelujah_protocol::{CaretRect, PanelSnapshot, SessionConfig, SwitchShortcut};
 
+pub mod ime_switch;
 pub mod layout;
 
 #[cfg(windows)]
@@ -113,6 +114,7 @@ pub struct UiConfig {
     pub theme: Theme,
     pub show_tray: bool,
     pub initial_show_annotations: bool,
+    pub initial_switch_shortcut: SwitchShortcut,
     pub tray_tooltip: String,
 }
 
@@ -122,6 +124,7 @@ impl Default for UiConfig {
             theme: Theme::verdant(),
             show_tray: true,
             initial_show_annotations: true,
+            initial_switch_shortcut: SwitchShortcut::default(),
             tray_tooltip: "HallelujahIME-Win".to_string(),
         }
     }
@@ -158,6 +161,7 @@ pub(crate) enum UiCommand {
     UpdateCaret(CaretRect),
     HidePanel,
     SetShowAnnotationsChecked(bool),
+    SetSwitchShortcut(SwitchShortcut),
     ShowSettings(Preferences),
     SettingsSaveResult(SaveOutcome),
     SettingsError(&'static str),
@@ -229,6 +233,10 @@ impl UiHandle {
     pub fn set_show_annotations_checked(&self, checked: bool) {
         self.queue
             .push(UiCommand::SetShowAnnotationsChecked(checked));
+    }
+
+    pub fn set_switch_shortcut(&self, shortcut: SwitchShortcut) {
+        self.queue.push(UiCommand::SetSwitchShortcut(shortcut));
     }
 
     pub fn show_settings(&self, config: Preferences) {

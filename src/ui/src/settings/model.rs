@@ -42,6 +42,8 @@ pub enum FocusId {
     ToggleSpace,
     TogglePinyin,
     RawPos(usize),
+    SwitchShortcut,
+    SwitchShortcutClear,
     FilterEdit,
     ShortcutEdit,
     ExpansionEdit,
@@ -122,6 +124,9 @@ pub struct PrefsLayout {
     pub raw_pos_enabled: bool,
     pub raw_pos_buttons: Vec<(usize, RectF)>,
     pub pinyin_chips_well: Option<RectF>,
+    pub switch_shortcut_card: Option<RectF>,
+    pub switch_shortcut_pill: Option<RectF>,
+    pub switch_shortcut_clear_btn: Option<RectF>,
 
     // Substitutions page
     pub filter_edit_rect: Option<RectF>,
@@ -179,6 +184,7 @@ pub struct PrefsState {
     pub validation_error: Option<String>,
     pub banner: Option<BannerKind>,
     pub saving: bool,
+    pub recording_shortcut: bool,
     pub hovered: Option<FocusId>,
     pub focused: Option<FocusId>,
 }
@@ -204,6 +210,7 @@ impl Default for PrefsState {
             validation_error: None,
             banner: None,
             saving: false,
+            recording_shortcut: false,
             hovered: None,
             focused: Some(FocusId::NavAppearance),
         }
@@ -254,6 +261,7 @@ impl PrefsState {
             self.page = page;
             self.hovered = None;
             self.validation_error = None;
+            self.recording_shortcut = false;
         }
     }
 
@@ -466,6 +474,10 @@ impl PrefsState {
 
     /// Handle Escape key. Returns `true` if the window should discard draft and hide.
     pub fn handle_escape(&mut self) -> bool {
+        if self.recording_shortcut {
+            self.recording_shortcut = false;
+            return false;
+        }
         if self.editing_key.is_some() {
             self.cancel_edit_row();
             return false;
@@ -498,6 +510,12 @@ impl PrefsState {
                     for pos in 1..=9 {
                         order.push(FocusId::RawPos(pos));
                     }
+                }
+                order.push(FocusId::SwitchShortcut);
+                if self.draft_config.switch_shortcut
+                    != hallelujah_protocol::SwitchShortcut::Disabled
+                {
+                    order.push(FocusId::SwitchShortcutClear);
                 }
             }
             PrefsPage::Substitutions => {
@@ -828,6 +846,19 @@ pub fn compute_layout(state: &mut PrefsState, width: f32, height: f32) -> PrefsL
                 pos_card.width - 32.0,
                 34.0,
             ));
+
+            let sw_card_y = pos_y + pos_h + 14.0;
+            let sw_card_h = 54.0;
+            let sw_card = RectF::new(content_x, sw_card_y, content_w, sw_card_h);
+            let clear_w = 54.0;
+            let pill_w = 158.0;
+            let ctrl_h = 30.0;
+            let ctrl_y = sw_card.y + (sw_card_h - ctrl_h) * 0.5;
+            let clear_btn = RectF::new(sw_card.right() - 16.0 - clear_w, ctrl_y, clear_w, ctrl_h);
+            let pill_rect = RectF::new(clear_btn.x - 8.0 - pill_w, ctrl_y, pill_w, ctrl_h);
+            layout.switch_shortcut_card = Some(sw_card);
+            layout.switch_shortcut_pill = Some(pill_rect);
+            layout.switch_shortcut_clear_btn = Some(clear_btn);
         }
         PrefsPage::Substitutions => {
             let top_y = 54.0;
@@ -1010,6 +1041,15 @@ impl PrefsLayout {
                 }
             }
         }
+        if self.switch_shortcut_pill.is_some_and(|r| r.contains(x, y)) {
+            return Some(FocusId::SwitchShortcut);
+        }
+        if self
+            .switch_shortcut_clear_btn
+            .is_some_and(|r| r.contains(x, y))
+        {
+            return Some(FocusId::SwitchShortcutClear);
+        }
 
         // Substitutions
         if self.filter_edit_rect.is_some_and(|r| r.contains(x, y)) {
@@ -1067,6 +1107,7 @@ mod tests {
                 pinyin: true,
                 raw_position: 1,
                 grid_columns: 7,
+                switch_shortcut: hallelujah_protocol::SwitchShortcut::default(),
             },
             substitutions: vec![
                 ("brb".to_string(), "be right back".to_string()),

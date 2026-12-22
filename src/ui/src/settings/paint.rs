@@ -1082,6 +1082,84 @@ impl<'a> DrawCtx<'a> {
                 }
             }
         }
+
+        if let Some(card) = self.layout.switch_shortcut_card {
+            self.draw_card(card);
+            self.draw_text(
+                "Switch IME shortcut",
+                &self.painter.body_fmt,
+                RectF::new(card.x + 16.0, card.y, 200.0, card.height),
+                INK,
+                1.0,
+            );
+            if let Some(pill) = self.layout.switch_shortcut_pill {
+                let recording = self.state.recording_shortcut;
+                let hovered = self.state.hovered == Some(FocusId::SwitchShortcut);
+                let shortcut = self.state.draft_config.switch_shortcut;
+                let is_off = shortcut == hallelujah_protocol::SwitchShortcut::Disabled;
+                let bg = if recording {
+                    ACCENT_SOFT
+                } else if hovered {
+                    BG_ROW_HOVER
+                } else {
+                    BG_WELL
+                };
+                let border = if recording {
+                    ACCENT
+                } else if hovered {
+                    0xB4C2BE
+                } else {
+                    BORDER_INPUT
+                };
+                let border_w = if recording { 1.75 } else { 1.0 };
+                self.fill_round(pill, 6.0, bg, 1.0);
+                self.stroke_round(pill, 6.0, border, border_w, 1.0);
+                let label = if recording {
+                    "Press shortcut…".to_owned()
+                } else {
+                    shortcut.display_label()
+                };
+                let fg = if recording {
+                    ACCENT_INK
+                } else if is_off {
+                    INK_MUTED
+                } else {
+                    INK
+                };
+                let fmt = if recording || !is_off {
+                    &self.painter.center_semi_fmt
+                } else {
+                    &self.painter.center_fmt
+                };
+                self.draw_text(&label, fmt, pill, fg, 1.0);
+                self.draw_focus_if(FocusId::SwitchShortcut, pill, 6.0);
+            }
+            if let Some(clear_btn) = self.layout.switch_shortcut_clear_btn {
+                let is_off = self.state.draft_config.switch_shortcut
+                    == hallelujah_protocol::SwitchShortcut::Disabled;
+                let hovered = !is_off && self.state.hovered == Some(FocusId::SwitchShortcutClear);
+                let alpha = if is_off { 0.45 } else { 1.0 };
+                let bg = if hovered { BG_ROW_HOVER } else { BG_CARD };
+                self.fill_round(clear_btn, 6.0, bg, alpha);
+                self.stroke_round(
+                    clear_btn,
+                    6.0,
+                    if hovered { 0xB4C2BE } else { BORDER_SUBTLE },
+                    1.0,
+                    alpha,
+                );
+                self.draw_text(
+                    "Clear",
+                    &self.painter.center_fmt,
+                    clear_btn,
+                    if is_off { INK_DISABLED } else { INK_MUTED },
+                    alpha,
+                );
+                if !is_off {
+                    self.draw_focus_if(FocusId::SwitchShortcutClear, clear_btn, 6.0);
+                }
+            }
+        }
     }
 
     fn draw_substitutions_page(&self) {

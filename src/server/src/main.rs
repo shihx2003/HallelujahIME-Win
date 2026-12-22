@@ -480,6 +480,7 @@ fn main() -> ExitCode {
         theme: Theme::by_id(DEFAULT_SKIN),
         show_tray: true,
         initial_show_annotations: preferences.show_annotation,
+        initial_switch_shortcut: preferences.switch_shortcut,
         tray_tooltip: format!("HallelujahIME-Win v{}", hallelujah_engine::version()),
     };
     let (ui_handle, ui_events, ui_join) = match start_ui_thread(ui_config) {
@@ -562,8 +563,14 @@ fn main() -> ExitCode {
                     ui_handle.set_show_annotations_checked(checked)
                 });
                 match &outcome {
-                    SaveOutcome::Saved { .. } => failed_auto_persist = None,
-                    SaveOutcome::IniFailed { .. } => failed_auto_persist = Some(config),
+                    SaveOutcome::Saved { .. } => {
+                        failed_auto_persist = None;
+                        ui_handle.set_switch_shortcut(config.switch_shortcut);
+                    }
+                    SaveOutcome::IniFailed { .. } => {
+                        failed_auto_persist = Some(config);
+                        ui_handle.set_switch_shortcut(config.switch_shortcut);
+                    }
                     SaveOutcome::SubstitutionsFailed { .. } => {}
                 }
                 ui_handle.settings_save_result(outcome);
@@ -711,6 +718,7 @@ mod save_flow_tests {
             commit_word_with_space: false,
             pinyin: false,
             raw_position: 3,
+            switch_shortcut: hallelujah_protocol::SwitchShortcut::BothShifts,
         };
         let persistence = SettingsPersistence {
             engine: &engine,

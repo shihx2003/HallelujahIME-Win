@@ -30,6 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
+use crate::ime_switch::{ComStaGuard, ImeProfileSwitcher, ImeSwitchHook, WM_APP_SWITCH_IME};
 use crate::layout::{compute_popup_origin, ScreenRect};
 use crate::renderer::{rgb_to_colorref, Renderer};
 use crate::tray::{TrayIcon, WM_APP_TRAY};
@@ -45,6 +46,8 @@ struct AppState {
     event_tx: mpsc::Sender<UiEvent>,
     renderer: Renderer,
     tray: Option<TrayIcon>,
+    switch_hook: ImeSwitchHook,
+    profile_switcher: ImeProfileSwitcher,
     taskbar_created_msg: u32,
     dpi: u32,
     show_annotations: bool,
@@ -105,6 +108,9 @@ impl AppState {
                         tray.set_show_annotations_checked(checked);
                     }
                     layout_dirty = true;
+                }
+                UiCommand::SetSwitchShortcut(shortcut) => {
+                    self.switch_hook.set_shortcut(shortcut);
                 }
                 UiCommand::ShowSettings(config) => self.open_settings = Some(config),
                 UiCommand::SettingsSaveResult(outcome) => self.save_results.push(outcome),
@@ -471,6 +477,7 @@ fn run_ui_loop(
     // SAFETY: All Win32 window, Direct2D, DirectWrite, and tray objects are created
     // and destroyed exclusively on this thread.
     unsafe {
+        let _com_guard = ComStaGuard::init();
         let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
         let hinstance = GetModuleHandleW(None).map_err(|e| {
@@ -528,6 +535,8 @@ fn run_ui_loop(
             None
         };
         let taskbar_created_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
+        let switch_hook = ImeSwitchHook::new(hwnd, config.initial_switch_shortcut);
+        let profile_switcher = ImeProfileSwitcher::new();
 
         let state = Box::new(AppState {
             hwnd,
@@ -535,6 +544,8 @@ fn run_ui_loop(
             event_tx,
             renderer,
             tray,
+            switch_hook,
+            profile_switcher,
             taskbar_created_msg,
             dpi,
             show_annotations: config.initial_show_annotations,
@@ -635,6 +646,11 @@ unsafe extern "system" fn wnd_proc(
             }
             WM_APP_TRAY => {
                 state.on_tray_message(lparam);
+                return LRESULT(0);
+            }
+            WM_APP_SWITCH_IME => {
+                state.hide_popup();
+                let _ = state.profile_switcher.toggle();
                 return LRESULT(0);
             }
             WM_MOUSEMOVE => {
