@@ -34,8 +34,7 @@ cmake-build-*/
 Cargo.lock.bak
 **/*.rs.bk
 
-# Copied large upstream dictionary binaries (keep assets/.gitkeep)
-assets/*.sqlite3
+# Ignore temporary SQLite journals and copied JSON assets (keep bundled SQLite dictionary tracked)
 assets/*.sqlite3-*
 assets/*.json
 
